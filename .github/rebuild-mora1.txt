@@ -1,1 +1,1 @@
-Rebuild MoraNora 0.1.0-mora.1 setelah fix MainActivity titleView (shadow WebView.title) 2026-12-28
+Rebuild MoraNora 0.1.0-mora.2 setelah kegagalan plugin transient di CI 2026-12-28
