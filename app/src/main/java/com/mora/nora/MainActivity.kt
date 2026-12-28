@@ -34,7 +34,7 @@ import java.io.ByteArrayInputStream
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var subtitle: TextView
-    private lateinit var progress: ProgressBar
+    private lateinit var progressBar: ProgressBar
     private lateinit var anonChip: TextView
     private lateinit var navScroll: HorizontalScrollView
     private val navChips = mutableMapOf<String, TextView>()
@@ -147,7 +147,7 @@ class MainActivity : Activity() {
         root.addView(divider())
 
         // ---------- Progress ----------
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressDrawable = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
@@ -157,7 +157,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, dp(2))
             visibility = View.GONE
         }
-        root.addView(progress)
+        root.addView(progressBar)
 
         // ---------- WebView ----------
         web = WebView(this).apply {
@@ -180,8 +180,8 @@ class MainActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView, newProgress: Int) {
-                    progress.progress = newProgress
-                    progress.visibility =
+                    progressBar.progress = newProgress
+                    progressBar.visibility =
                         if (newProgress in 1..99) View.VISIBLE else View.GONE
                 }
             }
