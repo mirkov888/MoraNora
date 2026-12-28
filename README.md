@@ -20,7 +20,8 @@ Belum dipush ke GitHub; repo dibuat pemilik nanti.
 - `rust/mora-nora-core`: registry 12 SNS, pembersih parameter tracking,
   pencocok host iklan, sanitasi nama file, CSS mode anonim. Unit test.
   JNI tanpa crate eksternal, fallback Kotlin jujur bila .so absen.
-- `app/`: shell Kotlin programmatic (tanpa Compose), WebView, bar SNS bawah,
+- `app/`: shell Kotlin programmatic (tanpa Compose), WebView, drawer kiri pilih web
+  (12 SNS + web sendiri tambah/edit/hapus tersimpan lokal),
   blokir host iklan via shouldInterceptRequest, unduhan via DownloadManager,
   mode anonim, cari DuckDuckGo.
 - Signing: keystore tetap Mora via GitHub Secrets yang sama
