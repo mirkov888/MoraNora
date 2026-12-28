@@ -27,7 +27,7 @@ import java.io.ByteArrayInputStream
  */
 class MainActivity : Activity() {
     private lateinit var web: WebView
-    private lateinit var title: TextView
+    private lateinit var titleView: TextView
     private var current: Sns = SNS_LIST[1]
     private var anonymous = false
 
@@ -43,13 +43,13 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(32, 20, 32, 12)
         }
-        title = TextView(this).apply {
+        titleView = TextView(this).apply {
             text = "Mora Nora"
             textSize = 20f
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        bar.addView(title)
+        bar.addView(titleView)
         bar.addView(Button(this).apply {
             setBackgroundColor(Color.BLACK); setTextColor(Color.WHITE)
             text = "Anonim"
@@ -109,7 +109,7 @@ class MainActivity : Activity() {
                     return false
                 }
                 override fun onPageFinished(view: WebView, url: String) {
-                    title.text = "Mora Nora · " + current.name
+                    titleView.text = "Mora Nora · " + current.name
                     injectCss()
                 }
             }
