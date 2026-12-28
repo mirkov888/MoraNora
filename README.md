@@ -1,0 +1,39 @@
+# Mora Nora
+
+Clone fitur Nora (SNS browser) ditulis ulang dengan Rust core + shell Android WebView.
+Belum dipush ke GitHub; repo dibuat pemilik nanti.
+
+## Audit upstream (2026-12-28)
+
+- Upstream: https://github.com/nonbili/Nora, AGPL-3.0, versi 0.9.10.
+- Aslinya React Native/Expo (Android/iOS) + desktop. Cara kerja: bungkus situs SNS
+  di WebView + injeksi kode blokir iklan.
+- SNS: Bluesky, Facebook, Instagram, LinkedIn, Pinterest, Reddit, Threads,
+  TikTok, Tumblr, VK, X, Xueqiu.
+- Fitur: tanpa iklan, multi-akun cookie terpisah, blocklist EasyList/EasyPrivacy,
+  unduh gambar + video fb/ig/tiktok/x, pilih teks, zoom, buang parameter tracking,
+  CSS kustom, mode anonim (sembunyi prompt login/buka aplikasi), cari post publik
+  tanpa login via DuckDuckGo.
+
+## Arsitektur Mora
+
+- `rust/mora-nora-core`: registry 12 SNS, pembersih parameter tracking,
+  pencocok host iklan, sanitasi nama file, CSS mode anonim. Unit test.
+  JNI tanpa crate eksternal, fallback Kotlin jujur bila .so absen.
+- `app/`: shell Kotlin programmatic (tanpa Compose), WebView, bar SNS bawah,
+  blokir host iklan via shouldInterceptRequest, unduhan via DownloadManager,
+  mode anonim, cari DuckDuckGo.
+- Signing: keystore tetap Mora via GitHub Secrets yang sama
+  (MORA_KEYSTORE_BASE64/PASSWORD, MORA_KEY_ALIAS/PASSWORD), update menimpa.
+
+## Tahap
+
+1. (ini) Source lokal + Rust core teruji + shell dasar. Belum build APK.
+2. Sesudah repo dibuat: push, tambah 4 secret, Actions build APK pertama.
+3. Multi-akun cookie terpisah (WebView profile), blocklist EasyList unduhan,
+   unduh video per SNS, CSS kustom UI, tab/deck.
+
+## Lisensi
+
+AGPL-3.0, sama seperti upstream. Kredit di NOTICE-MORA.md.
+Kode ditulis ulang, bukan salinan source upstream.
