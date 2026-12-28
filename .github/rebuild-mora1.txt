@@ -1,1 +1,1 @@
-Rebuild MoraNora 0.1.0-mora.1 setelah secret signing ditambahkan
+Rebuild MoraNora 0.1.0-mora.1 setelah secret signing dikonfirmasi user 2026-12-28
