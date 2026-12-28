@@ -1,0 +1,61 @@
+name: Build Mora Nora
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pulihkan file biner
+        run: |
+          find .mora-binary -name '*.b64' -print0 | while IFS= read -r -d '' f; do
+            out="${f#.mora-binary/}"; out="${out%.b64}"
+            mkdir -p "$(dirname "$out")"
+            base64 -d "$f" > "$out"
+            rm "$f"
+          done
+          chmod +x gradlew
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Rust Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Test dan build Rust core
+        run: |
+          cargo install cargo-ndk --locked
+          cd rust/mora-nora-core
+          cargo test
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../../app/src/main/jniLibs build --release
+      - name: Signing dari Secrets (wajib)
+        env:
+          MORA_KEYSTORE_BASE64: ${{ secrets.MORA_KEYSTORE_BASE64 }}
+          MORA_KEYSTORE_PASSWORD: ${{ secrets.MORA_KEYSTORE_PASSWORD }}
+          MORA_KEY_ALIAS: ${{ secrets.MORA_KEY_ALIAS }}
+          MORA_KEY_PASSWORD: ${{ secrets.MORA_KEY_PASSWORD }}
+        run: |
+          if [ -z "$MORA_KEYSTORE_BASE64" ]; then
+            echo "::error::Secrets signing kosong"; exit 1
+          fi
+          echo "$MORA_KEYSTORE_BASE64" | base64 -d > mora-release.keystore
+          cat > keystore.properties <<EOF
+          storeFile=mora-release.keystore
+          storePassword=$MORA_KEYSTORE_PASSWORD
+          keyAlias=$MORA_KEY_ALIAS
+          keyPassword=$MORA_KEY_PASSWORD
+          EOF
+      - name: Build APK
+        run: |
+          chmod +x gradlew || true
+          ./gradlew assembleRelease --stacktrace
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
+          APK=$(find app/build/outputs/apk -name '*release*.apk' | head -1)
+          cp "$APK" "MoraNora-v${VERSION}.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoraNora-APK
+          path: MoraNora-v*.apk
