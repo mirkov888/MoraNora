@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -19,7 +21,7 @@ android {
             val ks = listOf(rootProject.file("keystore.properties"), file("keystore.properties"))
                 .firstOrNull { it.exists() }
             if (ks != null) {
-                val p = java.util.Properties().apply { ks.inputStream().use { load(it) } }
+                val p = Properties().apply { ks.inputStream().use { load(it) } }
                 val wanted = p.getProperty("storeFile")?.trim().orEmpty()
                 val candidates = listOfNotNull(
                     wanted.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) },
