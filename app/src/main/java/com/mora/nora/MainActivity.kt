@@ -4,7 +4,9 @@ import android.app.Activity
 import android.app.DownloadManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -149,11 +151,24 @@ class MainActivity : Activity() {
         // ---------- Progress ----------
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            progressDrawable = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.WHITE, Color.rgb(170, 170, 170))
-            ).apply { cornerRadius = dp(999).toFloat() }
-            progressBackgroundDrawable = pill(Color.BLACK)
+            // ProgressBar tidak punya progressBackgroundDrawable; latar +
+            // isian harus satu LayerDrawable ber-id background/progress.
+            progressDrawable = LayerDrawable(
+                arrayOf(
+                    pill(Color.BLACK),
+                    ClipDrawable(
+                        GradientDrawable(
+                            GradientDrawable.Orientation.LEFT_RIGHT,
+                            intArrayOf(Color.WHITE, Color.rgb(170, 170, 170))
+                        ).apply { cornerRadius = dp(999).toFloat() },
+                        Gravity.LEFT,
+                        ClipDrawable.HORIZONTAL
+                    )
+                )
+            ).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
             layoutParams = LinearLayout.LayoutParams(-1, dp(2))
             visibility = View.GONE
         }
