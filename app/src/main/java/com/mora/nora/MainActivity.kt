@@ -1,5 +1,6 @@
 package com.mora.nora
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
@@ -7,11 +8,28 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ShortcutInfo
+import android.content.pm.PackageManager
 import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
+import android.net.http.SslError
+import android.util.Base64
+import android.view.ViewGroup
+import android.webkit.GeolocationPermissions
+import android.webkit.HttpAuthHandler
+import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebResourceError
 import android.webkit.WebStorage
+import android.content.ContentValues
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
@@ -20,6 +38,7 @@ import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
@@ -73,6 +92,16 @@ class MainActivity : Activity() {
     private var toolsTab = "download"
     private var pendingExportText = ""
     private var usageWarned = false
+    private lateinit var rootFrame: FrameLayout
+    @Volatile private var pageHostCached = ""
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var popupWeb: WebView? = null
+    private var popupHolder: FrameLayout? = null
+    private var pendingPermission: PermissionRequest? = null
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
     private val usageHandler = Handler(Looper.getMainLooper())
     private val usageRunnable = object : Runnable {
         override fun run() { tickUsage(); usageHandler.postDelayed(this, 30000) }
@@ -88,6 +117,9 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_COOKIES = 41
         private const val REQ_EXPORT_BACKUP = 42
         private const val REQ_IMPORT_BACKUP = 43
+        private const val REQ_FILE_CHOOSER = 44
+        private const val REQ_WEB_PERMISSION = 45
+        private const val REQ_GEO_PERMISSION = 46
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -147,16 +179,24 @@ class MainActivity : Activity() {
             .putString("custom_webs", arr.toString()).apply()
     }
 
-    private fun normalizeUrl(input: String): String? {
-        var u = input.trim()
+    private fun normalizeUrl(input: String, allowIntranet: Boolean = false): String? {
+        var u = input.trim().replace(" ", "%20")
         if (u.isEmpty()) return null
+        if (u == "about:blank") return u
         if (!u.contains("://")) u = "https://$u"
         val uri = runCatching { Uri.parse(u) }.getOrNull() ?: return null
         if (uri.scheme != "http" && uri.scheme != "https") return null
         val host = uri.host ?: return null
-        if (host != "localhost" && !host.contains(".")) return null
-        return u
+        val isIp = host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) || host.contains(":")
+        if (!allowIntranet && host != "localhost" && !isIp && !host.contains(".")) return null
+        // Domain internasional (IDN) -> punycode supaya WebView bisa resolve.
+        val asciiHost = runCatching { java.net.IDN.toASCII(host) }.getOrDefault(host)
+        return if (asciiHost != host) u.replace(host, asciiHost) else u
     }
+
+    private fun isLocalHost(host: String): Boolean =
+        host == "localhost" || host.endsWith(".local") ||
+            host.matches(Regex("""(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\..*"""))
 
     private fun hostOf(url: String): String =
         runCatching { Uri.parse(url).host }.getOrNull() ?: url
@@ -182,6 +222,7 @@ class MainActivity : Activity() {
             ?: SNS_LIST[1]
 
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        rootFrame = frame
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
@@ -312,92 +353,19 @@ class MainActivity : Activity() {
         web = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            settings.apply {
-                javaScriptEnabled = prefBool("pref_js", true)
-                domStorageEnabled = true
-                databaseEnabled = true
-                setSupportZoom(true)
-                builtInZoomControls = prefBool("pref_zoom_controls", true)
-                displayZoomControls = false
-                loadWithOverviewMode = true
-                useWideViewPort = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
-                textZoom = prefInt("zoom", 100)
-                if (android.os.Build.VERSION.SDK_INT >= 26) {
-                    safeBrowsingEnabled = prefBool("pref_safe", true)
-                }
-            }
+            configureWebSettings(this)
             CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !prefBool("privacy_3p_cookies", false))
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView, newProgress: Int) {
-                    progressBar.progress = newProgress
-                    progressBar.visibility =
-                        if (newProgress in 1..99) View.VISIBLE else View.GONE
-                }
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView, request: WebResourceRequest
-                ): WebResourceResponse? {
-                    val host = request.url.host?.lowercase() ?: return null
-                    val pageHost = runCatching { Uri.parse(view.url ?: "").host?.lowercase() }.getOrNull() ?: ""
-                    val adHit = adblockOn() && !prefBool("adblock_off_$pageHost", false) &&
-                        (RustCore.isAdHost(host) || domainHit(host, adDomains))
-                    val trackerHit = privacyOn() &&
-                        (domainHit(host, trackerDomains) || domainHit(host, knownTrackers))
-                    return if (adHit || trackerHit) {
-                        blockedCount++
-                        WebResourceResponse(
-                            "text/plain", "utf-8",
-                            ByteArrayInputStream(ByteArray(0))
-                        )
-                    } else null
-                }
-
-                override fun shouldOverrideUrlLoading(
-                    view: WebView, request: WebResourceRequest
-                ): Boolean {
-                    var target = request.url.toString()
-                    if (privacyOn() && prefBool("privacy_https", true) && target.startsWith("http://")) {
-                        target = "https://" + target.removePrefix("http://")
-                    }
-                    if (privacyOn() && prefBool("privacy_tracking", true)) {
-                        target = RustCore.cleanUrl(target)
-                    }
-                    if (target != request.url.toString()) {
-                        view.loadUrl(target); return true
-                    }
-                    return false
-                }
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    injectCss(); injectExtensions(); applyDesktop()
-                }
-            }
-            setDownloadListener { url, _, contentDisposition, mimeType, _ ->
-                runCatching {
-                    val name = android.webkit.URLUtil.guessFileName(
-                        url, contentDisposition, mimeType
-                    )
-                    val req = DownloadManager.Request(Uri.parse(url))
-                        .setTitle(name)
-                        .setNotificationVisibility(
-                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                        )
-                        .setDestinationInExternalPublicDir(
-                            Environment.DIRECTORY_DOWNLOADS, name
-                        )
-                    (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
-                    Toast.makeText(
-                        this@MainActivity, "Mengunduh $name", Toast.LENGTH_SHORT
-                    ).show()
-                }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(
+                this, !prefBool("privacy_3p_cookies", false)
+            )
+            webChromeClient = makeChromeClient(popup = false)
+            webViewClient = makeWebClient(popup = false)
+            addJavascriptInterface(BlobBridge(), "MoraBlob")
+            setDownloadListener { url, ua, disposition, mime, _ ->
+                handleDownload(url, ua, disposition, mime)
             }
         }
-        defaultUserAgent = web.settings.userAgentString
+        defaultUserAgent = web.settings.userAgentString?.replace("; wv", "")
         applyDesktop()
         content.addView(web)
         frame.addView(content)
@@ -501,10 +469,20 @@ class MainActivity : Activity() {
         setContentView(frame)
         refreshAnon()
         val shortcutUrl = intent?.getStringExtra("open_url")
+        val viewUrl = intent?.takeIf { it.action == Intent.ACTION_VIEW }
+            ?.dataString?.takeIf { it.startsWith("http") }
+        val sharedText = intent?.takeIf { it.action == Intent.ACTION_SEND }
+            ?.getStringExtra(Intent.EXTRA_TEXT)
+            ?.let { Regex("""https?://\S+""").find(it)?.value }
+        val restored = savedInstanceState?.let { web.restoreState(it) } != null
         if (!shortcutUrl.isNullOrBlank()) {
             subtitle.text = intent?.getStringExtra("open_name") ?: current.name
             web.loadUrl(shortcutUrl)
-        } else select(current, load = true)
+        } else if (viewUrl != null) {
+            subtitle.text = hostOf(viewUrl); web.loadUrl(viewUrl)
+        } else if (sharedText != null) {
+            subtitle.text = hostOf(sharedText); web.loadUrl(sharedText)
+        } else if (!restored) select(current, load = true)
     }
 
     // ---------- Drawer ----------
@@ -683,7 +661,7 @@ class MainActivity : Activity() {
             .setView(box)
             .setNegativeButton("Batal", null)
             .setPositiveButton("Simpan") { _, _ ->
-                val url = normalizeUrl(urlInput.text.toString())
+                val url = normalizeUrl(urlInput.text.toString(), allowIntranet = true)
                 if (url == null) {
                     Toast.makeText(
                         this, "Alamat web tidak valid", Toast.LENGTH_SHORT
@@ -757,7 +735,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun injectCss() {
+    private fun injectCss(target: WebView = web) {
         if (!anonymous) return
         val css = when (current.id) {
             "instagram", "threads" ->
@@ -768,10 +746,577 @@ class MainActivity : Activity() {
             else -> ""
         }
         if (css.isEmpty()) return
-        val js = "(function(){var s=document.createElement('style');" +
+        val js = "(function(){if(document.getElementById('mora-anon'))return;" +
+            "var s=document.createElement('style');s.id='mora-anon';" +
             "s.textContent=" + JSONObject.quote(css) + ";" +
-            "document.head.appendChild(s);})()"
-        web.evaluateJavascript(js, null)
+            "document.head&&document.head.appendChild(s);})()"
+        target.evaluateJavascript(js, null)
+    }
+
+
+
+    // ---------- Kompatibilitas website seluas mungkin ----------
+    // WebView Android adalah mesinnya: hampir semua website jalan, kecuali
+    // yang butuh API di luar WebView (ekstensi Chrome, WebUSB/WebSerial,
+    // DRM Widevine L1, plugin). Sisanya ditutup di sini: popup OAuth,
+    // upload file, fullscreen video, kamera/mikrofon/lokasi, dialog JS,
+    // skema aplikasi lain, mixed content, unduhan blob/data, error page.
+    private fun configureWebSettings(view: WebView) {
+        view.setBackgroundColor(Color.BLACK)
+        view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        view.setOffscreenPreRaster(true)
+        view.settings.apply {
+            javaScriptEnabled = prefBool("pref_js", true)
+            domStorageEnabled = true
+            databaseEnabled = true
+            setSupportZoom(true)
+            builtInZoomControls = prefBool("pref_zoom_controls", true)
+            displayZoomControls = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+            defaultTextEncodingName = "utf-8"
+            minimumFontSize = 1
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+            blockNetworkLoads = false
+            mediaPlaybackRequiresUserGesture = false
+            // Banyak situs lama memuat aset http dari halaman https.
+            mixedContentMode = if (prefBool("compat_mixed", true))
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            else WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            textZoom = prefInt("zoom", 100)
+            // Popup (login OAuth, target=_blank, pembayaran).
+            setSupportMultipleWindows(prefBool("compat_popups", true))
+            javaScriptCanOpenWindowsAutomatically = prefBool("compat_popups", true)
+            setGeolocationEnabled(prefBool("compat_location", true))
+            allowContentAccess = true
+            @Suppress("DEPRECATION")
+            allowFileAccess = true
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                safeBrowsingEnabled = prefBool("pref_safe", true)
+            }
+            // Buang penanda "; wv": sebagian situs menolak WebView mentah.
+            val baseUa = defaultUserAgent ?: userAgentString?.replace("; wv", "")
+            if (baseUa != null) userAgentString = baseUa
+        }
+    }
+
+    private fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
+        if (request.isForMainFrame) return null
+        val host = request.url.host?.lowercase() ?: return null
+        val pageHost = pageHostCached
+        // Jangan blokir first-party: situsnya sendiri tidak boleh rusak
+        // hanya karena domainnya masuk list.
+        if (pageHost.isNotEmpty() &&
+            (host == pageHost || host.endsWith(".$pageHost") || pageHost.endsWith(".$host"))
+        ) return null
+        val adHit = adblockOn() && !prefBool("adblock_off_$pageHost", false) &&
+            (RustCore.isAdHost(host) || domainHit(host, adDomains))
+        val trackerHit = privacyOn() &&
+            (domainHit(host, trackerDomains) || domainHit(host, knownTrackers))
+        return if (adHit || trackerHit) {
+            blockedCount++
+            WebResourceResponse(
+                "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
+            )
+        } else null
+    }
+
+    private fun openExternalScheme(url: String): Boolean {
+        if (!prefBool("compat_external", true)) return false
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val intent = if (uri.scheme == "intent") {
+            runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
+                ?: return false
+        } else Intent(Intent.ACTION_VIEW, uri)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val fallback = intent.getStringExtra("browser_fallback_url")
+        return runCatching { startActivity(intent); true }.getOrElse {
+            if (!fallback.isNullOrBlank()) {
+                web.loadUrl(fallback); true
+            } else {
+                toast("Tidak ada aplikasi untuk membuka link ini"); true
+            }
+        }
+    }
+
+    private fun makeWebClient(popup: Boolean): WebViewClient = object : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView, request: WebResourceRequest
+        ): WebResourceResponse? = interceptRequest(request)
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView, request: WebResourceRequest
+        ): Boolean {
+            val raw = request.url.toString()
+            val scheme = request.url.scheme?.lowercase().orEmpty()
+            if (scheme !in setOf("http", "https", "about", "data", "blob", "javascript", "file", "content")) {
+                return if (request.isForMainFrame) openExternalScheme(raw) else true
+            }
+            if (!request.isForMainFrame) return false
+            var target = raw
+            val host = request.url.host?.lowercase().orEmpty()
+            if (privacyOn() && prefBool("privacy_https", true) &&
+                target.startsWith("http://") && !isLocalHost(host)
+            ) {
+                target = "https://" + target.removePrefix("http://")
+            }
+            if (privacyOn() && prefBool("privacy_tracking", true)) {
+                target = RustCore.cleanUrl(target)
+            }
+            if (target != raw) {
+                view.loadUrl(target); return true
+            }
+            return false
+        }
+
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            if (!popup) {
+                pageHostCached = hostOf(url).lowercase()
+                progressBar.visibility = View.VISIBLE
+            }
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            if (!popup) {
+                pageHostCached = hostOf(url).lowercase()
+                progressBar.visibility = View.GONE
+                applyDesktop()
+            }
+            injectCss(view); injectExtensions(view)
+        }
+
+        override fun onReceivedError(
+            view: WebView, request: WebResourceRequest, error: WebResourceError
+        ) {
+            if (!request.isForMainFrame) return
+            val failing = request.url.toString()
+            if (failing.startsWith("about:") || failing.startsWith("data:")) return
+            progressBar.visibility = View.GONE
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Halaman gagal dimuat")
+                .setMessage(
+                    hostOf(failing) + "\n" +
+                        (error.description?.toString() ?: "Kesalahan jaringan") +
+                        "\nCek koneksi, atau matikan AdBlock/Privacy untuk situs ini bila perlu."
+                )
+                .setNegativeButton("Tutup", null)
+                .setNeutralButton("Buka di browser lain") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(failing)))
+                    }
+                }
+                .setPositiveButton("Coba lagi") { _, _ -> view.loadUrl(failing) }
+                .show()
+        }
+
+        override fun onReceivedSslError(
+            view: WebView, handler: SslErrorHandler, error: SslError
+        ) {
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Sertifikat bermasalah")
+                .setMessage(
+                    "Sertifikat " + hostOf(error.url) +
+                        " tidak valid. Lanjut hanya bila kamu percaya situs ini."
+                )
+                .setNegativeButton("Batal") { _, _ -> handler.cancel() }
+                .setPositiveButton("Tetap lanjut") { _, _ -> handler.proceed() }
+                .setOnCancelListener { handler.cancel() }
+                .show()
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView, handler: HttpAuthHandler, host: String, realm: String
+        ) {
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+            }
+            val userInput = EditText(this@MainActivity).apply {
+                hint = "Username"; setTextColor(Color.WHITE)
+                setHintTextColor(Color.rgb(130, 130, 130)); setSingleLine(true)
+            }
+            val passInput = EditText(this@MainActivity).apply {
+                hint = "Password"; setTextColor(Color.WHITE)
+                setHintTextColor(Color.rgb(130, 130, 130)); setSingleLine(true)
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            box.addView(userInput); box.addView(passInput)
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Login $host")
+                .setView(box)
+                .setNegativeButton("Batal") { _, _ -> handler.cancel() }
+                .setPositiveButton("Login") { _, _ ->
+                    handler.proceed(
+                        userInput.text.toString(), passInput.text.toString()
+                    )
+                }
+                .setOnCancelListener { handler.cancel() }
+                .show()
+        }
+
+        override fun onRenderProcessGone(
+            view: WebView, detail: RenderProcessGoneDetail
+        ): Boolean {
+            toast("Mesin web restart, halaman dimuat ulang")
+            if (popup) closePopup() else recreate()
+            return true
+        }
+    }
+
+    private fun makeChromeClient(popup: Boolean): WebChromeClient =
+        object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (popup) return
+                progressBar.progress = newProgress
+                progressBar.visibility =
+                    if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                if (!popup && !title.isNullOrBlank()) subtitle.text = title
+            }
+
+            override fun onCreateWindow(
+                view: WebView, isDialog: Boolean, isUserGesture: Boolean,
+                resultMsg: android.os.Message
+            ): Boolean {
+                if (!prefBool("compat_popups", true)) return false
+                val child = WebView(this@MainActivity).apply {
+                    configureWebSettings(this)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(
+                        this, !prefBool("privacy_3p_cookies", false)
+                    )
+                    webChromeClient = makeChromeClient(popup = true)
+                    webViewClient = makeWebClient(popup = true)
+                    setDownloadListener { url, ua, disposition, mime, _ ->
+                        handleDownload(url, ua, disposition, mime)
+                    }
+                }
+                showPopup(child)
+                val transport = resultMsg.obj as WebView.WebViewTransport
+                transport.webView = child
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView) {
+                if (popup) closePopup()
+            }
+
+            override fun onShowCustomView(
+                view: View, callback: CustomViewCallback
+            ) {
+                if (customView != null) {
+                    callback.onCustomViewHidden(); return
+                }
+                customView = view
+                customViewCallback = callback
+                view.setBackgroundColor(Color.BLACK)
+                rootFrame.addView(
+                    view, FrameLayout.LayoutParams(-1, -1)
+                )
+                window.addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                )
+            }
+
+            override fun onHideCustomView() {
+                val view = customView ?: return
+                (view.parent as? ViewGroup)?.removeView(view)
+                customView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+                window.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                )
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = callback
+                val intent = runCatching { params?.createIntent() }.getOrNull()
+                    ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+                    }
+                return runCatching {
+                    startActivityForResult(intent, REQ_FILE_CHOOSER); true
+                }.getOrElse {
+                    this@MainActivity.filePathCallback = null
+                    callback?.onReceiveValue(null)
+                    toast("Tidak ada aplikasi pemilih file")
+                    false
+                }
+            }
+
+            override fun onJsAlert(
+                view: WebView, url: String, message: String, result: JsResult
+            ): Boolean {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(hostOf(url)).setMessage(message)
+                    .setPositiveButton("OK") { _, _ -> result.confirm() }
+                    .setOnCancelListener { result.cancel() }
+                    .show()
+                return true
+            }
+
+            override fun onJsConfirm(
+                view: WebView, url: String, message: String, result: JsResult
+            ): Boolean {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(hostOf(url)).setMessage(message)
+                    .setNegativeButton("Batal") { _, _ -> result.cancel() }
+                    .setPositiveButton("OK") { _, _ -> result.confirm() }
+                    .setOnCancelListener { result.cancel() }
+                    .show()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView, url: String, message: String,
+                defaultValue: String?, result: JsPromptResult
+            ): Boolean {
+                val input = EditText(this@MainActivity).apply {
+                    setText(defaultValue ?: ""); setTextColor(Color.WHITE)
+                    setSingleLine(true)
+                }
+                val box = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(8), dp(20), 0); addView(input)
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(hostOf(url)).setMessage(message).setView(box)
+                    .setNegativeButton("Batal") { _, _ -> result.cancel() }
+                    .setPositiveButton("OK") { _, _ ->
+                        result.confirm(input.text.toString())
+                    }
+                    .setOnCancelListener { result.cancel() }
+                    .show()
+                return true
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest) {
+                if (!prefBool("compat_media", true)) {
+                    request.deny(); return
+                }
+                val needed = mutableListOf<String>()
+                if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources &&
+                    checkSelfPermission(Manifest.permission.CAMERA) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) needed.add(Manifest.permission.CAMERA)
+                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources &&
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) needed.add(Manifest.permission.RECORD_AUDIO)
+                if (needed.isEmpty()) {
+                    request.grant(request.resources)
+                } else {
+                    pendingPermission?.deny()
+                    pendingPermission = request
+                    requestPermissions(needed.toTypedArray(), REQ_WEB_PERMISSION)
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (pendingPermission == request) pendingPermission = null
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String, callback: GeolocationPermissions.Callback
+            ) {
+                if (!prefBool("compat_location", true)) {
+                    callback.invoke(origin, false, false); return
+                }
+                val granted = checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED ||
+                    checkSelfPermission(
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    callback.invoke(origin, true, false)
+                } else {
+                    pendingGeoOrigin = origin
+                    pendingGeoCallback = callback
+                    requestPermissions(
+                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION),
+                        REQ_GEO_PERMISSION
+                    )
+                }
+            }
+        }
+
+    private fun webChromeHideCustom() {
+        val view = customView ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        customView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        window.clearFlags(
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        )
+    }
+
+    private fun showPopup(child: WebView) {
+        closePopup()
+        popupWeb = child
+        val holder = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.rgb(10, 10, 10), 18, Color.rgb(52, 52, 52))
+            layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
+                val m = dp(12); setMargins(m, m, m, m)
+            }
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(8), dp(8))
+        }
+        head.addView(TextView(this).apply {
+            text = "Jendela popup"
+            textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        head.addView(TextView(this).apply {
+            text = "✕"; textSize = 20f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE); isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { closePopup() }
+        })
+        card.addView(head)
+        child.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        card.addView(child)
+        holder.addView(card)
+        popupHolder = holder
+        rootFrame.addView(holder)
+    }
+
+    private fun closePopup() {
+        val holder = popupHolder ?: return
+        popupHolder = null
+        rootFrame.removeView(holder)
+        popupWeb?.apply {
+            stopLoading(); webChromeClient = null; webViewClient = null
+            (parent as? ViewGroup)?.removeView(this); destroy()
+        }
+        popupWeb = null
+    }
+
+    inner class BlobBridge {
+        @JavascriptInterface
+        fun fail() {
+            runOnUiThread { toast("Unduhan blob gagal atau terlalu besar (maks 40 MB)") }
+        }
+
+        @JavascriptInterface
+        fun save(name: String, mime: String, base64: String) {
+            runOnUiThread {
+                runCatching {
+                    saveBytesDownload(
+                        name.ifBlank { "unduhan" }, mime,
+                        Base64.decode(base64, Base64.DEFAULT)
+                    )
+                }.onFailure { toast("Unduhan blob gagal: " + (it.message ?: "")) }
+            }
+        }
+    }
+
+    private fun saveBytesDownload(name: String, mime: String, bytes: ByteArray) {
+        val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120)
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mime.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+            ) ?: error("MediaStore menolak")
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: error("Tidak bisa menulis file")
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            dir.mkdirs()
+            java.io.File(dir, safeName).writeBytes(bytes)
+        }
+        toast("Tersimpan di Download: $safeName")
+    }
+
+    private fun handleDownload(
+        url: String, userAgent: String?, disposition: String?, mime: String?
+    ) {
+        when {
+            url.startsWith("blob:") -> {
+                val name = URLUtil.guessFileName(url, disposition, mime)
+                val js = "(function(){fetch(" + JSONObject.quote(url) +
+                    ").then(function(r){return r.blob()}).then(function(b){" +
+                    "if(b.size>41943040){throw new Error('terlalu besar')}" +
+                    "var fr=new FileReader();fr.onload=function(){" +
+                    "var d=fr.result;MoraBlob.save(" + JSONObject.quote(name) + "," +
+                    JSONObject.quote(mime ?: "") +
+                    ",d.substring(d.indexOf(',')+1))};fr.readAsDataURL(b)})" +
+                    ".catch(function(e){MoraBlob.fail()})})()"
+                web.evaluateJavascript(js, null)
+                toast("Menyiapkan unduhan...")
+            }
+            url.startsWith("data:") -> runCatching {
+                val comma = url.indexOf(',')
+                require(comma > 0) { "data tidak valid" }
+                val meta = url.substring(5, comma)
+                val dataMime = meta.substringBefore(';')
+                    .ifBlank { mime ?: "application/octet-stream" }
+                val payload = url.substring(comma + 1)
+                val bytes = if (meta.contains("base64")) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else Uri.decode(payload).toByteArray()
+                saveBytesDownload(
+                    URLUtil.guessFileName(url, disposition, dataMime),
+                    dataMime, bytes
+                )
+            }.onFailure { toast("Unduhan gagal: " + (it.message ?: "")) }
+            else -> runCatching {
+                val name = URLUtil.guessFileName(url, disposition, mime)
+                val req = DownloadManager.Request(Uri.parse(url))
+                    .setTitle(name)
+                    .setMimeType(mime)
+                    .setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                    )
+                    .setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_DOWNLOADS, name
+                    )
+                CookieManager.getInstance().getCookie(url)?.let {
+                    req.addRequestHeader("Cookie", it)
+                }
+                if (!userAgent.isNullOrBlank()) {
+                    req.addRequestHeader("User-Agent", userAgent)
+                }
+                currentUrl().takeIf { it.startsWith("http") }?.let {
+                    req.addRequestHeader("Referer", it)
+                }
+                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager)
+                    .enqueue(req)
+                toast("Mengunduh $name")
+            }.onFailure { toast("Download gagal: " + (it.message ?: "")) }
+        }
     }
 
 
@@ -853,21 +1398,21 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun injectExtensions() {
+    private fun injectExtensions(target: WebView = web) {
         val scripts = mutableListOf<String>()
         if (adblockSiteOn() && prefBool("adblock_cosmetic", true)) {
             scripts.add(
-                "var s=document.createElement('style');s.textContent=" + JSONObject.quote(
+                "if(!document.getElementById('mora-adblock')){var s=document.createElement('style');s.id='mora-adblock';s.textContent=" + JSONObject.quote(
                     "ins.adsbygoogle,iframe[src*='doubleclick'],iframe[src*='googlesyndication']," +
                     "[id^='google_ads'],[class*='ad-banner'],[class*='adsbygoogle']," +
                     "div[data-ad-slot],div[data-ad-client]{display:none!important}"
-                ) + ";document.head&&document.head.appendChild(s);"
+                ) + ";document.head&&document.head.appendChild(s);}"
             )
         }
         if (privacyOn() && prefBool("privacy_referrer", true)) {
             scripts.add(
-                "var m=document.createElement('meta');m.name='referrer';m.content='no-referrer';" +
-                "document.head&&document.head.appendChild(m);"
+                "if(!document.querySelector('meta[name=referrer]')){var m=document.createElement('meta');m.name='referrer';m.content='no-referrer';" +
+                "document.head&&document.head.appendChild(m);}"
             )
         }
         val host = currentHost()
@@ -881,7 +1426,7 @@ class MainActivity : Activity() {
         val userJs = prefStr("js_global", "") + "\n" + prefStr("js_host_$host", "")
         if (userJs.isNotBlank()) scripts.add(userJs)
         if (scripts.isNotEmpty()) {
-            web.evaluateJavascript("(function(){try{" + scripts.joinToString("\n") + "}catch(e){}})()", null)
+            target.evaluateJavascript("(function(){try{" + scripts.joinToString("\n") + "}catch(e){}})()", null)
         }
     }
 
@@ -1423,7 +1968,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.4") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.5") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -1443,6 +1988,29 @@ class MainActivity : Activity() {
             if (android.os.Build.VERSION.SDK_INT >= 26) web.settings.safeBrowsingEnabled = on
         })
         body.addView(settingRow("⌕", "Zoom", "Ukuran teks halaman", prefInt("zoom", 100).toString() + "%") { showZoom() })
+        body.addView(sectionLabel("Kompatibilitas website"))
+        body.addView(toggleRow("Popup & jendela baru", "Login OAuth, pembayaran, target=_blank", "compat_popups", true,
+            { showPreferences() }) { on ->
+            web.settings.setSupportMultipleWindows(on)
+            web.settings.javaScriptCanOpenWindowsAutomatically = on
+        })
+        body.addView(toggleRow("Mixed content", "Aset http di halaman https tetap dimuat", "compat_mixed", true,
+            { showPreferences() }) { on ->
+            web.settings.mixedContentMode = if (on)
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            else WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            web.reload()
+        })
+        body.addView(toggleRow("Kamera & mikrofon", "Situs bisa minta izin saat dibutuhkan", "compat_media", true,
+            { showPreferences() }))
+        body.addView(toggleRow("Lokasi", "Situs bisa minta izin lokasi saat dibutuhkan", "compat_location", true,
+            { showPreferences() }) { on -> web.settings.setGeolocationEnabled(on) })
+        body.addView(toggleRow("Buka aplikasi lain", "Link tel:, mailto:, intent: diteruskan ke aplikasi", "compat_external", true,
+            { showPreferences() }))
+        body.addView(panelDesc(
+            "Hampir semua website jalan di mesin WebView Android. Yang tidak bisa: " +
+            "ekstensi Chrome, WebUSB/WebSerial, dan DRM Widevine L1 (Netflix HD dsb)."
+        ))
         showOverlay(shell)
     }
 
@@ -1632,7 +2200,7 @@ class MainActivity : Activity() {
         prefs().all.forEach { (k, v) ->
             p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.4").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.5").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -1664,7 +2232,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.4"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.5"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -1684,6 +2252,10 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.5 — Kompatibilitas website seluas mungkin: popup OAuth, upload file, " +
+            "fullscreen video, kamera/mikrofon/lokasi, dialog JS, skema aplikasi lain, " +
+            "mixed content, unduhan blob/data, halaman error + retry, state tersimpan, " +
+            "AdBlock tidak memblokir first-party, build minify.\n\n" +
             "mora.4 — Menu ⋮ seperti Nora, Tools Download/Site Data, Settings lengkap, " +
             "extension AdBlock + Privacy, bookmark, profil terpisah, user CSS/JS, usage limits, backup.\n\n" +
             "mora.3 — Drawer pilih web + tambah web sendiri.\n" +
@@ -1696,6 +2268,20 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val callback = filePathCallback; filePathCallback = null
+            val uris = mutableListOf<Uri>()
+            if (resultCode == RESULT_OK && data != null) {
+                data.data?.let { uris.add(it) }
+                data.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+            callback?.onReceiveValue(
+                if (uris.isEmpty()) null else uris.distinct().toTypedArray()
+            )
+            return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
@@ -1712,22 +2298,72 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        if (!::web.isInitialized) return
         val url = intent?.getStringExtra("open_url")
-        if (!url.isNullOrBlank() && ::web.isInitialized) web.loadUrl(url)
+            ?: intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString
+            ?: intent?.takeIf { it.action == Intent.ACTION_SEND }
+                ?.getStringExtra(Intent.EXTRA_TEXT)
+                ?.let { Regex("""https?://\S+""").find(it)?.value }
+        if (!url.isNullOrBlank()) web.loadUrl(url)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (::web.isInitialized) web.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_WEB_PERMISSION -> {
+                val request = pendingPermission; pendingPermission = null
+                if (request == null) return
+                val granted = request.resources.filter { resource ->
+                    when (resource) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            checkSelfPermission(Manifest.permission.CAMERA) ==
+                                PackageManager.PERMISSION_GRANTED
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                        else -> true
+                    }
+                }.toTypedArray()
+                if (granted.isEmpty()) request.deny() else request.grant(granted)
+            }
+            REQ_GEO_PERMISSION -> {
+                val ok = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+                pendingGeoOrigin?.let { pendingGeoCallback?.invoke(it, ok, false) }
+                pendingGeoOrigin = null; pendingGeoCallback = null
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        if (::web.isInitialized) web.onResume()
         usageHandler.removeCallbacks(usageRunnable)
         usageHandler.postDelayed(usageRunnable, 30000)
     }
 
     override fun onPause() {
         usageHandler.removeCallbacks(usageRunnable)
+        if (::web.isInitialized) web.onPause()
+        CookieManager.getInstance().flush()
         super.onPause()
     }
 
     override fun onDestroy() {
+        closePopup()
+        filePathCallback?.onReceiveValue(null); filePathCallback = null
+        pendingPermission?.deny(); pendingPermission = null
+        if (::web.isInitialized) {
+            web.stopLoading()
+            (web.parent as? ViewGroup)?.removeView(web)
+            web.destroy()
+        }
         if (prefBool("privacy_clear_exit", false)) {
             runCatching {
                 CookieManager.getInstance().removeAllCookies(null)
@@ -1741,6 +2377,8 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            customView != null -> webChromeHideCustom()
+            popupHolder != null -> closePopup()
             overlayRoot.visibility == View.VISIBLE -> hideOverlay()
             drawerOpen -> closeDrawer()
             web.canGoBack() -> web.goBack()

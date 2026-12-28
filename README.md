@@ -34,6 +34,18 @@ Belum dipush ke GitHub; repo dibuat pemilik nanti.
 - Extension AdBlock: EasyList unduhan + cosmetic filtering + per-site toggle.
   Extension Privacy: EasyPrivacy, buang parameter tracking, blokir cookie
   pihak ketiga, HTTPS upgrade, referrer protection, hapus cookie saat keluar.
+- mora.5: kompatibilitas website seluas mungkin di mesin WebView Android:
+  popup OAuth/pembayaran (jendela baru), upload file, fullscreen video,
+  kamera/mikrofon/lokasi (izin runtime saat situs minta), dialog JS
+  alert/confirm/prompt, HTTP auth, sertifikat bermasalah (pilihan user),
+  skema tel:/mailto:/intent: ke aplikasi lain, mixed content + cleartext
+  (HTTPS upgrade tetap default), unduhan blob/data, halaman error + retry,
+  state WebView tersimpan saat rotasi/proses mati, buka link http/https dan
+  share teks dari aplikasi lain, domain IDN, AdBlock tidak memblokir
+  first-party, tracking-clean hanya navigasi utama. Optimasi: renderer
+  priority, offscreen pre-raster, cache host halaman, injeksi CSS dedupe,
+  minify + shrink resources. Batas jujur WebView: ekstensi Chrome,
+  WebUSB/WebSerial, DRM Widevine L1 tidak bisa.
 - Signing: keystore tetap Mora via GitHub Secrets yang sama
   (MORA_KEYSTORE_BASE64/PASSWORD, MORA_KEY_ALIAS/PASSWORD), update menimpa.
 

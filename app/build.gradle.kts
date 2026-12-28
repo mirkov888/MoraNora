@@ -11,13 +11,18 @@ android {
         applicationId = "com.mora.nora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.0-mora.4"
+        versionCode = 5
+        versionName = "0.1.0-mora.5"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val ks = listOf(rootProject.file("keystore.properties"), file("keystore.properties"))
                 .firstOrNull { it.exists() }
             if (ks != null) {
