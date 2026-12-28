@@ -11,8 +11,8 @@ android {
         applicationId = "com.mora.nora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.0-mora.3"
+        versionCode = 4
+        versionName = "0.1.0-mora.4"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildTypes {

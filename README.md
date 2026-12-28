@@ -24,6 +24,16 @@ Belum dipush ke GitHub; repo dibuat pemilik nanti.
   (12 SNS + web sendiri tambah/edit/hapus tersimpan lokal),
   blokir host iklan via shouldInterceptRequest, unduhan via DownloadManager,
   mode anonim, cari DuckDuckGo.
+- mora.4: menu titik tiga seperti Nora (Reload, Scroll to top, Open URL,
+  Desktop site, Block ads on this site, Zoom, Add bookmark, Share,
+  Add to Home screen, Extensions, Tools, Settings), Tools Download video
+  FB/IG/TikTok/X + cobalt.tools dan Site Data (export/inject cookie,
+  clear site data), Settings lengkap (Preferences, Appearance, Services,
+  User Styles & Scripts CSS/JS, Usage limits, Profiles & Sessions cookie
+  terpisah, Bookmarks, Search, Sync/Backup file lokal, About, Changelog).
+- Extension AdBlock: EasyList unduhan + cosmetic filtering + per-site toggle.
+  Extension Privacy: EasyPrivacy, buang parameter tracking, blokir cookie
+  pihak ketiga, HTTPS upgrade, referrer protection, hapus cookie saat keluar.
 - Signing: keystore tetap Mora via GitHub Secrets yang sama
   (MORA_KEYSTORE_BASE64/PASSWORD, MORA_KEY_ALIAS/PASSWORD), update menimpa.
 
