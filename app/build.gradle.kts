@@ -16,11 +16,26 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            val ks = rootProject.file("keystore.properties")
-            if (ks.exists()) {
+            val ks = listOf(rootProject.file("keystore.properties"), file("keystore.properties"))
+                .firstOrNull { it.exists() }
+            if (ks != null) {
                 val p = java.util.Properties().apply { ks.inputStream().use { load(it) } }
+                val wanted = p.getProperty("storeFile")?.trim().orEmpty()
+                val candidates = listOfNotNull(
+                    wanted.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) },
+                    wanted.takeIf { it.isNotEmpty() }?.let { file(it) },
+                    rootProject.file("mora-release.keystore"),
+                    file("mora.keystore"),
+                    rootProject.file("mora.keystore"),
+                    file("mora-release.keystore")
+                )
+                val resolved = candidates.firstOrNull { it.exists() }
+                    ?: throw GradleException(
+                        "Keystore signing tidak ditemukan. Dicek: " +
+                            candidates.joinToString { it.absolutePath }
+                    )
                 signingConfig = signingConfigs.create("mora") {
-                    storeFile = rootProject.file(p.getProperty("storeFile"))
+                    storeFile = resolved
                     storePassword = p.getProperty("storePassword")
                     keyAlias = p.getProperty("keyAlias")
                     keyPassword = p.getProperty("keyPassword")
