@@ -70,6 +70,13 @@ Kode ditulis ulang, bukan salinan source upstream.
   config provider/server sendiri, mis. Proton VPN free); private key
   hanya tersimpan lokal. APK membesar karena native WireGuard.
 
+- mora.10: panel akun tidak lagi stuck di belakang drawer (drawer
+  ditutup sebelum panel akun dibuka, overlay elevation di atas
+  drawer), buka drawer tanpa bangun ulang isi, animasi drawer lama
+  dibatalkan, refresh rate 120 Hz diterapkan ulang di onResume,
+  cookie login di-flush juga di onTrimMemory. Login tersimpan
+  sesudah keluar/update APK selama tidak uninstall/hapus data.
+
 - mora.7: Proxy Extension bawaan (WebView tidak bisa memasang extension
   Chrome .crx): ProxyController AndroidX, browser-only tanpa izin VPN,
   cari + tes proxy HTTP gratis elite/SSL dari ProxyScrape (fallback 3

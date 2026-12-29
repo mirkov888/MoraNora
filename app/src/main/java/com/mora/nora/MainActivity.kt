@@ -468,6 +468,7 @@ class MainActivity : Activity() {
         }
         drawerPanel.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             addView(drawerList)
         })
@@ -476,6 +477,9 @@ class MainActivity : Activity() {
         overlayRoot = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
             visibility = View.GONE
+            // Di atas drawer (elevation 16dp): tanpa ini drawer selalu
+            // menutupi panel akun/menu dan menelan semua sentuhan.
+            elevation = dp(24).toFloat()
             addView(View(this@MainActivity).apply {
                 setBackgroundColor(Color.argb(150, 0, 0, 0))
                 layoutParams = FrameLayout.LayoutParams(-1, -1)
@@ -530,7 +534,11 @@ class MainActivity : Activity() {
     private fun openDrawer() {
         if (drawerOpen) return
         drawerOpen = true
-        rebuildDrawer()
+        // Isi drawer tidak dibangun ulang tiap buka (semua perubahan
+        // akun/web/bookmark sudah memanggil rebuildDrawer sendiri):
+        // buka drawer jadi murni animasi, tanpa alokasi baris baru.
+        drawerScrim.animate().cancel()
+        drawerPanel.animate().cancel()
         drawerScrim.visibility = View.VISIBLE
         drawerScrim.alpha = 0f
         drawerScrim.animate().alpha(1f).setDuration(180).start()
@@ -542,12 +550,25 @@ class MainActivity : Activity() {
     private fun closeDrawer() {
         if (!drawerOpen) return
         drawerOpen = false
+        drawerScrim.animate().cancel()
+        drawerPanel.animate().cancel()
         drawerScrim.animate().alpha(0f).setDuration(180)
             .withEndAction { drawerScrim.visibility = View.GONE }.start()
         drawerPanel.animate()
             .translationX(-drawerPanel.layoutParams.width.toFloat())
             .setDuration(200)
             .withEndAction { drawerPanel.visibility = View.GONE }.start()
+    }
+
+    // Tutup drawer seketika tanpa animasi: dipakai sebelum membuka
+    // panel akun supaya panel langsung bisa disentuh/digeser.
+    private fun hideDrawerNow() {
+        drawerOpen = false
+        drawerScrim.animate().cancel()
+        drawerPanel.animate().cancel()
+        drawerScrim.visibility = View.GONE
+        drawerPanel.visibility = View.GONE
+        drawerPanel.translationX = 0f
     }
 
     private fun sectionLabel(text: String): TextView = TextView(this).apply {
@@ -941,6 +962,10 @@ class MainActivity : Activity() {
     }
 
     private fun showAccounts(site: Sns, back: (() -> Unit)? = null) {
+        // Drawer ditutup dulu: dulu panel akun terbuka di belakang
+        // drawer dan tidak bisa disentuh sama sekali (stuck).
+        hideDrawerNow()
+        flushCookies(force = true)
         val (shell, body) = panelShell(site.name + " — Akun") {
             if (back != null) back.invoke() else { hideOverlay(); openDrawer() }
         }
@@ -1891,6 +1916,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8); marginEnd = dp(8) }
         } else FrameLayout.LayoutParams(-1, -1)
         overlayHolder.addView(panel, lp)
+        overlayRoot.bringToFront()
         overlayRoot.visibility = View.VISIBLE
     }
 
@@ -1928,6 +1954,7 @@ class MainActivity : Activity() {
         }
         shell.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             addView(body)
         })
@@ -2977,7 +3004,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.9") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.10") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -3233,7 +3260,7 @@ class MainActivity : Activity() {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.9").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.10").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -3266,7 +3293,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.9"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.10"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -3286,6 +3313,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.10 — Panel akun tidak lagi stuck di belakang drawer: drawer ditutup sebelum panel akun dibuka dan overlay selalu di atas drawer. Buka drawer tanpa bangun ulang isi (animasi murni), animasi lama dibatalkan supaya tidak nyangkut, refresh rate 120 Hz diterapkan ulang tiap kembali ke app, cookie login di-flush juga saat sistem mau membunuh proses. Login tetap tersimpan sesudah keluar/update APK (selama tidak uninstall/hapus data).\n\n" +
             "mora.9 — Player video situs streaming/dewasa jalan: request media (mp4/m3u8/segmen) tidak lagi diblokir AdBlock/Privacy, referrer jadi origin saja supaya CDN video tidak menolak 403, popunder tanpa ketukan ditolak agar player tidak tertutup iklan, video dipaksa inline + preload, dialog gagal muat menawarkan Proxy Extension bila situs diblokir ISP.\n\n" +
             "mora.9 — Multi-akun per SNS: Akun 1/2/3 (maks 5) per SNS, cookie + storage terpisah via multi-profile WebView, ganti dari chip akun/tekan lama di drawer atau Settings > Profiles & Sessions, tanpa logout dan tanpa restart. Akun 1 memakai login yang sudah ada. Tambah/ubah nama/hapus akun; hapus akun membersihkan data profilnya. WebView lama tanpa multi-profile hanya bisa Akun 1.\n\n" +
             "mora.8 — Menu ⋮ simple: 4 aksi cepat + 5 baris. Sesi login awet: cookie di-flush tiap halaman selesai, AdBlock/Privacy tidak lagi memblokir API satu domain (graph.facebook.com dsb), UA tidak ganti di tengah sesi, hapus-cookie-saat-keluar hanya saat app benar-benar ditutup.\n\n" +
@@ -3390,6 +3418,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        applyRefreshRate()
         if (::web.isInitialized) { applyCookiePolicy(web); web.onResume() }
         usageHandler.removeCallbacks(usageRunnable)
         usageHandler.postDelayed(usageRunnable, 30000)
@@ -3407,6 +3436,12 @@ class MainActivity : Activity() {
     override fun onStop() {
         flushCookies(force = true)
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        // Sistem mau membunuh proses: simpan cookie login ke disk dulu.
+        flushCookies(force = true)
+        super.onTrimMemory(level)
     }
 
     override fun onDestroy() {
