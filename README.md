@@ -70,6 +70,7 @@ Kode ditulis ulang, bukan salinan source upstream.
   config provider/server sendiri, mis. Proton VPN free); private key
   hanya tersimpan lokal. APK membesar karena native WireGuard.
 
+- mora.14: tetap di web anti paksa aplikasi (blokir intent/market/deep-link, link Play Store, unduhan APK, banner install app; toggle Settings > Preferences default nyala).
 - mora.13: fix logout X + semua SNS (popup login ikut profil akun, x.com/twitter.com satu sesi, API/auth tidak diblokir, UA dibekukan, flush semua profil).
 
 - mora.12: foreground icon launcher diperkecil (inset 15%) masuk

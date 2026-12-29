@@ -1345,6 +1345,33 @@ class MainActivity : Activity() {
         } else null
     }
 
+    private fun stayInWeb(): Boolean = prefBool("stay_in_web", true)
+
+    // Website tidak boleh memaksa download APK / buka aplikasi lain:
+    // scheme intent/market/app dan link store diblokir, tetap di WebView.
+    // Link intent yang punya browser_fallback_url dibuka fallback web-nya.
+    private fun blockAppRedirect(view: WebView, url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return true
+        if (uri.scheme == "intent") {
+            val intent = runCatching {
+                Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+            }.getOrNull()
+            val fallback = intent?.getStringExtra("browser_fallback_url")
+            if (!fallback.isNullOrBlank() &&
+                (fallback.startsWith("https://") || fallback.startsWith("http://"))
+            ) view.loadUrl(fallback)
+        }
+        return true
+    }
+
+    private fun isAppStoreUrl(uri: Uri): Boolean {
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        return (host == "play.google.com" && path.startsWith("/store")) ||
+            host == "market.android.com" ||
+            host == "apps.apple.com" || host == "itunes.apple.com"
+    }
+
     private fun openExternalScheme(url: String): Boolean {
         if (!prefBool("compat_external", true)) return false
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
@@ -1374,9 +1401,20 @@ class MainActivity : Activity() {
             val raw = request.url.toString()
             val scheme = request.url.scheme?.lowercase().orEmpty()
             if (scheme !in setOf("http", "https", "about", "data", "blob", "javascript", "file", "content")) {
-                return if (request.isForMainFrame) openExternalScheme(raw) else true
+                if (!request.isForMainFrame) return true
+                // Tetap di web: intent/market/deep-link aplikasi diblokir.
+                // tel/mailto/sms/geo dari ketukan user tetap boleh.
+                if (stayInWeb() && scheme !in setOf("tel", "mailto", "sms", "smsto", "geo")) {
+                    return blockAppRedirect(view, raw)
+                }
+                return openExternalScheme(raw)
             }
             if (!request.isForMainFrame) return false
+            if (stayInWeb() && (isAppStoreUrl(request.url) ||
+                    request.url.path?.lowercase()?.endsWith(".apk") == true)) {
+                toast("Tetap di web: link aplikasi/APK diblokir")
+                return true
+            }
             var target = raw
             val host = request.url.host?.lowercase().orEmpty()
             if (privacyOn() && prefBool("privacy_https", true) &&
@@ -1808,6 +1846,11 @@ class MainActivity : Activity() {
     private fun handleDownload(
         url: String, userAgent: String?, disposition: String?, mime: String?
     ) {
+        if (stayInWeb() && (url.substringBefore('?').lowercase().endsWith(".apk") ||
+                mime == "application/vnd.android.package-archive")) {
+            toast("Tetap di web: unduhan APK diblokir")
+            return
+        }
         when {
             url.startsWith("blob:") -> {
                 val name = URLUtil.guessFileName(url, disposition, mime)
@@ -1947,6 +1990,34 @@ class MainActivity : Activity() {
 
     private fun injectExtensions(target: WebView = web) {
         val scripts = mutableListOf<String>()
+        if (stayInWeb()) {
+            // Sembunyikan banner "install/open app" + link store, dan
+            // cegat klik deep-link aplikasi sebelum navigasi terjadi.
+            scripts.add(
+                "if(!window.__moraStayWeb){window.__moraStayWeb=1;" +
+                "var css=\"[class*='app-banner'],[id*='app-banner'],[class*='smart-banner']," +
+                "[class*='install-app'],[class*='download-app'],[class*='open-app']," +
+                "[class*='app-install'],[id*='install-app'],a[href*='play.google.com/store']," +
+                "a[href^='market:'],a[href^='intent:']{display:none!important}\";" +
+                "var st=document.createElement('style');st.textContent=css;" +
+                "document.head&&document.head.appendChild(st);" +
+                "var metas=document.querySelectorAll('meta[name=apple-itunes-app],meta[name=google-play-app]');" +
+                "for(var i=0;i<metas.length;i++)metas[i].remove();" +
+                "var re=/(download|install|get|open in|buka|unduh|pasang).{0,24}(the |our )?app|aplikasi/i;" +
+                "var scan=function(){var els=document.querySelectorAll('a,button,div,section');" +
+                "for(var i=0;i<els.length;i++){var e=els[i];var t=(e.innerText||'').trim();" +
+                "if(!t||t.length>90||!re.test(t))continue;" +
+                "var cs=getComputedStyle(e);var cls=((e.className||'')+' '+(e.id||'')).toLowerCase();" +
+                "if(cs.position==='fixed'||cs.position==='sticky'||" +
+                "/app|banner|install|download|open/.test(cls))e.style.display='none';}};" +
+                "scan();var pending=false;new MutationObserver(function(){if(pending)return;pending=true;" +
+                "setTimeout(function(){pending=false;scan();},600);}).observe(document.documentElement,{childList:true,subtree:true});" +
+                "document.addEventListener('click',function(ev){var a=ev.target.closest&&ev.target.closest('a[href]');" +
+                "if(!a)return;var h=a.getAttribute('href')||'';" +
+                "if(/^(intent|market|android-app):/i.test(h)||h.indexOf('play.google.com/store')>=0){" +
+                "ev.preventDefault();ev.stopPropagation();}},true);}"
+            )
+        }
         // Player video situs streaming/dewasa: paksa inline (tidak lompat
         // fullscreen sendiri) + preload metadata supaya durasi/thumbnail
         // muncul dan tombol play langsung responsif.
@@ -3094,7 +3165,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.13") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.14") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -3139,7 +3210,9 @@ class MainActivity : Activity() {
             { showPreferences() }))
         body.addView(toggleRow("Lokasi", "Situs bisa minta izin lokasi saat dibutuhkan", "compat_location", true,
             { showPreferences() }) { on -> web.settings.setGeolocationEnabled(on) })
-        body.addView(toggleRow("Buka aplikasi lain", "Link tel:, mailto:, intent: diteruskan ke aplikasi", "compat_external", true,
+        body.addView(toggleRow("Tetap di web (anti paksa aplikasi)", "Blokir intent/deep-link ke aplikasi, link Play Store, unduhan APK, dan banner install app. Matikan bila pembayaran butuh aplikasi lain", "stay_in_web", true,
+            { showPreferences() }) { injectExtensions() })
+        body.addView(toggleRow("Buka aplikasi lain", "Link tel:, mailto:, intent: diteruskan ke aplikasi (kalah dari Tetap di web)", "compat_external", true,
             { showPreferences() }))
         body.addView(panelDesc(
             "Hampir semua website jalan di mesin WebView Android. Yang tidak bisa: " +
@@ -3350,7 +3423,7 @@ class MainActivity : Activity() {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.13").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.14").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -3383,7 +3456,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.13"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.14"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -3403,6 +3476,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.14 — Tetap di web: website tidak bisa lagi memaksa download APK atau menyuruh buka aplikasi lain. Intent/market/deep-link aplikasi dan link Play Store diblokir (fallback web intent tetap dibuka), unduhan .apk ditolak, banner install/open app disembunyikan. Toggle Settings > Preferences > Tetap di web, default nyala; matikan bila pembayaran butuh aplikasi lain. tel/mailto/sms/geo dari ketukan tetap jalan.\n\n" +
             "mora.13 — Fix logout X + semua SNS: popup login/OAuth sekarang memakai profil akun yang sama (dulu cookie auth_token X nyangkut di profil Default), x.com/twitter.com/twimg dianggap satu situs sesi, host API/auth tidak diblokir AdBlock/Privacy, host halaman dibaca per-request bukan global, UA mobile dibekukan supaya update WebView tidak mengubah identitas sesi, toggle hapus-cookie-saat-keluar + blokir cookie pihak ketiga dimatikan sekali, flush cookie semua profil termasuk popup. Login sekali lagi sesudah update, sesudah itu harus persisten.\n\n" +
             "mora.12 — Icon launcher diperkecil masuk safe-zone adaptive icon (inset 15%), pesut tengkorak koboy tidak lagi kepotong mask bulat/squircle, background tactical camo tetap.\n\n" +
             "mora.11 — Icon baru: background tactical camo ala Discord, pesut tengkorak koboy diberi outline gelap + shadow supaya lebih tegas dan terbaca di launcher.\n\n" +
