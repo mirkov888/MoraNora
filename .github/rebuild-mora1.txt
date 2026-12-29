@@ -1,1 +1,1 @@
-Rebuild MoraNora 0.1.0-mora.8 menu simple + sesi login awet 2026-12-29
+Rebuild MoraNora 0.1.0-mora.9 multi-akun per SNS 2026-12-29

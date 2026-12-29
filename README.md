@@ -77,6 +77,19 @@ Kode ditulis ulang, bukan salinan source upstream.
   cek IP, matikan/hapus. Proxy publik tidak aman untuk login/bayar;
   untuk akun pakai WireGuard tepercaya. Proxy tidak ikut backup.
 
+- mora.9: player video situs streaming/dewasa: request media
+  (mp4/m3u8/segmen HLS/DASH, Accept video/audio, Sec-Fetch-Dest)
+  tidak pernah diblokir AdBlock/Privacy (CDN video pihak ketiga
+  sering masuk EasyList/EasyPrivacy dan player mati total),
+  referrer protection jadi strict-origin-when-cross-origin
+  (no-referrer membuat CDN hotlink-check menolak 403; origin saja
+  lolos, path tetap privat), popunder tanpa ketukan user ditolak
+  (toggle Preferences > Blokir popunder, default nyala; popup
+  OAuth/bayar dari ketukan tetap jalan), video dipaksa
+  playsinline + preload metadata, poster default hitam, dialog
+  gagal muat menawarkan Proxy Extension bila situs diblokir ISP
+  (proxy publik tetap tidak untuk login).
+
 - mora.8: menu titik tiga simple (4 aksi cepat Reload/Open URL/
   Bookmark/Share + Desktop site, Block ads, Extensions, Tools,
   Settings; Zoom di Preferences, Proxy/VPN di Extensions, Scroll to
@@ -86,3 +99,15 @@ Kode ditulis ulang, bukan salinan source upstream.
   di tengah sesi, parameter generik s/t/si/feature tidak lagi dibuang
   dari URL, hapus-cookie-saat-keluar hanya saat app benar-benar
   ditutup (bukan rotasi/recreate). Prefs di-cache.
+
+- mora.9: multi-akun per SNS (maks 5 akun/SNS). Tiap akun profil
+  WebView sendiri (multi-profile AndroidX: cookie, DOM storage, cache
+  terpisah), ganti dari chip akun / tekan lama SNS di drawer atau
+  Settings > Profiles & Sessions, tanpa logout dan tanpa restart.
+  Akun 1 memakai profil Default, jadi login yang sudah ada tidak
+  hilang. Tambah/ubah nama/hapus akun; hapus akun membersihkan data
+  profilnya (bila profil sedang dimuat, dibersihkan saat app restart).
+  WebView yang di-cache maks 4 profil. WebView lama tanpa
+  MULTI_PROFILE hanya bisa Akun 1 dan diberi peringatan jujur.
+  Proxy Extension hanya berlaku di profil utama; akun tambahan
+  memakai koneksi langsung/VPN.

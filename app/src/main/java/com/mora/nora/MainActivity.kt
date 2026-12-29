@@ -69,7 +69,10 @@ import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import androidx.webkit.ProxyConfig
+import androidx.webkit.Profile
+import androidx.webkit.ProfileStore
 import androidx.webkit.ProxyController
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 /**
@@ -114,6 +117,13 @@ class MainActivity : Activity() {
         }
     }
     private lateinit var rootFrame: FrameLayout
+    private lateinit var webHolder: FrameLayout
+    // Multi-akun per SNS: tiap akun SNS punya profil WebView sendiri
+    // (cookie + DOM storage + cache terpisah). Akun 1 memakai profil
+    // Default supaya login lama tidak hilang; akun 2+ profil bernama.
+    private data class SnsAccount(val id: String, val label: String)
+    private val webCache = LinkedHashMap<String, WebView>()
+    private var currentProfileName: String = Profile.DEFAULT_PROFILE_NAME
     @Volatile private var pageHostCached = ""
     private var lastCookieFlushMs = 0L
     private var lastAppliedUa: String? = null
@@ -237,6 +247,7 @@ class MainActivity : Activity() {
                 )
             }
         }
+        processPendingProfileDeletes()
         applyRefreshRate()
         applyProxyExtension(reload = false)
         loadCustomWebs()
@@ -313,7 +324,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         subtitle = TextView(this).apply {
-            text = current.name
+            text = subtitleFor(current)
             textSize = 12f
             setTextColor(Color.rgb(160, 160, 160))
             maxLines = 1
@@ -377,21 +388,15 @@ class MainActivity : Activity() {
         content.addView(progressBar)
 
         // ---------- WebView ----------
-        web = WebView(this).apply {
+        // Satu WebView per profil akun, di-cache (maks 4) supaya ganti
+        // akun/SNS tidak me-restart app dan halaman akun lain tetap ada.
+        webHolder = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            configureWebSettings(this)
-            applyCookiePolicy(this)
-            webChromeClient = makeChromeClient(popup = false)
-            webViewClient = makeWebClient(popup = false)
-            addJavascriptInterface(BlobBridge(), "MoraBlob")
-            setDownloadListener { url, ua, disposition, mime, _ ->
-                handleDownload(url, ua, disposition, mime)
-            }
         }
-        defaultUserAgent = web.settings.userAgentString?.replace("; wv", "")
+        content.addView(webHolder)
+        showWebView(profileNameForSite(current))
         applyDesktop()
-        content.addView(web)
         frame.addView(content)
         frameMeter = TextView(this).apply {
             text = "120Hz …"
@@ -569,6 +574,9 @@ class MainActivity : Activity() {
             setOnClickListener { select(site, load = true) }
             if (custom) {
                 setOnLongClickListener { showCustomOptions(site); true }
+            } else if (isSns(site)) {
+                // Tekan lama SNS = ganti akun SNS itu tanpa logout.
+                setOnLongClickListener { showAccounts(site); true }
             }
         }
         row.addView(TextView(this).apply {
@@ -596,7 +604,8 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         texts.addView(TextView(this).apply {
-            text = hostOf(site.home)
+            text = hostOf(site.home) + if (isSns(site) && accountsFor(site).size > 1)
+                " • " + accountsFor(site).size + " akun" else ""
             textSize = 12f
             setTextColor(
                 if (selected) Color.rgb(80, 80, 80) else Color.rgb(140, 140, 140)
@@ -605,6 +614,28 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         row.addView(texts)
+        if (!custom && isSns(site)) {
+            // Chip akun selalu terlihat: ketuk untuk ganti/tambah akun.
+            row.addView(TextView(this).apply {
+                text = activeAccount(site).label + " ▾"
+                textSize = 12f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (selected) Color.WHITE else Color.rgb(220, 220, 220))
+                background = pill(
+                    if (selected) Color.BLACK else Color.rgb(28, 28, 28),
+                    if (selected) 0 else Color.rgb(60, 60, 60)
+                )
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                maxWidth = dp(112)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Akun " + site.name
+                setOnClickListener { showAccounts(site) }
+            })
+        }
         if (custom) {
             row.addView(TextView(this).apply {
                 text = "⋯"
@@ -658,7 +689,7 @@ class MainActivity : Activity() {
             setOnClickListener { showAddEditDialog(null) }
         })
         drawerList.addView(TextView(this).apply {
-            text = "Tekan lama web sendiri untuk edit / hapus."
+            text = "Chip akun / tekan lama SNS: ganti akun. Web sendiri: edit / hapus."
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(110, 110, 110))
@@ -751,12 +782,286 @@ class MainActivity : Activity() {
 
     private fun select(sns: Sns, load: Boolean) {
         current = sns
-        subtitle.text = sns.name
+        subtitle.text = subtitleFor(sns)
         getSharedPreferences("mora_nora", MODE_PRIVATE).edit()
             .putString("last_id", sns.id).apply()
+        showWebView(profileNameForSite(sns))
         rebuildDrawer()
         closeDrawer()
         if (load) { applyDesktopFor(sns.home); web.loadUrl(sns.home) }
+    }
+
+    // ---------- Multi-akun per SNS ----------
+    private fun isSns(site: Sns): Boolean = SNS_LIST.any { it.id == site.id }
+
+    private fun multiProfileSupported(): Boolean =
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }
+            .getOrDefault(false)
+
+    private fun accountsFor(site: Sns): List<SnsAccount> {
+        val list = mutableListOf<SnsAccount>()
+        runCatching {
+            val arr = JSONObject(prefStr("sns_accounts", "{}"))
+                .optJSONArray(site.id) ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val acc = SnsAccount(o.getString("id"), o.getString("label"))
+                if (list.none { it.id == acc.id }) list.add(acc)
+            }
+        }
+        if (list.none { it.id == "utama" }) list.add(0, SnsAccount("utama", "Akun 1"))
+        list.sortBy { if (it.id == "utama") 0 else 1 }
+        return list.take(5)
+    }
+
+    private fun saveAccounts(site: Sns, accounts: List<SnsAccount>) {
+        val root = runCatching { JSONObject(prefStr("sns_accounts", "{}")) }
+            .getOrDefault(JSONObject())
+        val arr = JSONArray()
+        accounts.forEach { arr.put(JSONObject().put("id", it.id).put("label", it.label)) }
+        root.put(site.id, arr)
+        setPrefStr("sns_accounts", root.toString())
+    }
+
+    private fun activeAccount(site: Sns): SnsAccount {
+        val id = runCatching {
+            JSONObject(prefStr("sns_active_account", "{}")).optString(site.id, "utama")
+        }.getOrDefault("utama")
+        return accountsFor(site).firstOrNull { it.id == id } ?: accountsFor(site).first()
+    }
+
+    private fun setActiveAccount(site: Sns, account: SnsAccount) {
+        val root = runCatching { JSONObject(prefStr("sns_active_account", "{}")) }
+            .getOrDefault(JSONObject())
+        root.put(site.id, account.id)
+        setPrefStr("sns_active_account", root.toString())
+    }
+
+    private fun profileNameFor(site: Sns, account: SnsAccount): String =
+        if (account.id == "utama") Profile.DEFAULT_PROFILE_NAME
+        else ("mora_" + site.id + "_" + account.id)
+            .lowercase().replace(Regex("[^a-z0-9_-]"), "_")
+
+    private fun profileNameForSite(site: Sns): String =
+        if (isSns(site) && multiProfileSupported())
+            profileNameFor(site, activeAccount(site))
+        else Profile.DEFAULT_PROFILE_NAME
+
+    private fun subtitleFor(site: Sns): String =
+        if (isSns(site) && accountsFor(site).size > 1)
+            site.name + " • " + activeAccount(site).label
+        else site.name
+
+    private fun createWebView(profileName: String): WebView {
+        val view = WebView(this)
+        if (profileName != Profile.DEFAULT_PROFILE_NAME && multiProfileSupported()) {
+            // Profil harus dipasang sebelum WebView memuat apa pun.
+            ProfileStore.getInstance().getOrCreateProfile(profileName)
+            WebViewCompat.setProfile(view, profileName)
+        }
+        view.apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            configureWebSettings(this)
+            applyCookiePolicy(this)
+            webChromeClient = makeChromeClient(popup = false)
+            webViewClient = makeWebClient(popup = false)
+            addJavascriptInterface(BlobBridge(), "MoraBlob")
+            setDownloadListener { url, ua, disposition, mime, _ ->
+                handleDownload(url, ua, disposition, mime)
+            }
+        }
+        if (defaultUserAgent == null) {
+            defaultUserAgent = view.settings.userAgentString?.replace("; wv", "")
+        }
+        return view
+    }
+
+    private fun showWebView(profileName: String) {
+        val target = webCache.remove(profileName) ?: createWebView(profileName)
+        webCache[profileName] = target
+        if (::web.isInitialized && web === target) {
+            currentProfileName = profileName
+            return
+        }
+        if (::web.isInitialized) {
+            flushCookies(force = true)
+            web.onPause()
+            (web.parent as? ViewGroup)?.removeView(web)
+        }
+        web = target
+        currentProfileName = profileName
+        lastAppliedUa = null
+        pageHostCached = hostOf(web.url ?: current.home).lowercase()
+        webHolder.removeAllViews()
+        webHolder.addView(web)
+        // Samakan setting (JS/zoom/cookie) dengan preferensi terbaru.
+        configureWebSettings(web)
+        applyCookiePolicy(web)
+        applyDesktop()
+        web.onResume()
+        trimWebCache()
+    }
+
+    private fun trimWebCache() {
+        while (webCache.size > 4) {
+            val eldest = webCache.keys.firstOrNull { it != currentProfileName } ?: return
+            webCache.remove(eldest)?.apply {
+                stopLoading()
+                (parent as? ViewGroup)?.removeView(this)
+                destroy()
+            }
+        }
+    }
+
+    private fun destroyCachedWebView(profileName: String) {
+        webCache.remove(profileName)?.apply {
+            stopLoading()
+            (parent as? ViewGroup)?.removeView(this)
+            destroy()
+        }
+    }
+
+    private fun processPendingProfileDeletes() {
+        if (!multiProfileSupported()) return
+        val pending = runCatching {
+            val arr = JSONArray(prefStr("pending_profile_deletes", "[]"))
+            (0 until arr.length()).map { arr.getString(it) }
+        }.getOrDefault(emptyList())
+        if (pending.isEmpty()) return
+        val still = mutableListOf<String>()
+        pending.forEach { name ->
+            val ok = runCatching {
+                val store = ProfileStore.getInstance()
+                store.getProfile(name) == null || store.deleteProfile(name)
+            }.getOrDefault(false)
+            if (!ok) still.add(name)
+        }
+        setPrefStr("pending_profile_deletes", JSONArray(still).toString())
+    }
+
+    private fun showAccounts(site: Sns, back: (() -> Unit)? = null) {
+        val (shell, body) = panelShell(site.name + " — Akun") {
+            if (back != null) back.invoke() else { hideOverlay(); openDrawer() }
+        }
+        val accounts = accountsFor(site)
+        val active = activeAccount(site)
+        body.addView(panelDesc(
+            "Tiap akun cookie dan storage-nya terpisah. Ganti akun tanpa " +
+                "logout, akun lain tetap login. Akun 1 adalah login yang " +
+                "sudah ada sekarang." +
+                if (!multiProfileSupported())
+                    "\nWebView HP ini belum mendukung multi-profile, jadi " +
+                        "akun tambahan belum bisa dibuat. Update Android " +
+                        "System WebView / Chrome dulu."
+                else if (proxyEnabled())
+                    "\nProxy Extension aktif: proxy hanya berlaku di profil " +
+                        "utama. Akun tambahan memakai koneksi langsung/VPN, " +
+                        "dan proxy publik memang tidak aman untuk login."
+                else ""
+        ))
+        accounts.forEach { account ->
+            body.addView(settingRow(
+                if (account.id == active.id) "●" else "○",
+                account.label,
+                if (account.id == "utama") "Login yang sudah ada (profil utama)"
+                else "Cookie & storage terpisah",
+                if (account.id == active.id) "Aktif" else null
+            ) {
+                if (account.id == active.id && current.id == site.id) {
+                    hideOverlay(); closeDrawer()
+                } else {
+                    setActiveAccount(site, account)
+                    hideOverlay()
+                    select(site, load = true)
+                    toast(site.name + ": " + account.label)
+                }
+            })
+            body.addView(actionButton("Ubah nama: " + account.label) {
+                inputDialog("Nama akun", "Contoh: Akun kerja", account.label) { raw ->
+                    val label = raw.trim().take(24)
+                    if (label.isBlank()) { toast("Nama kosong"); return@inputDialog }
+                    saveAccounts(site, accountsFor(site).map {
+                        if (it.id == account.id) it.copy(label = label) else it
+                    })
+                    if (current.id == site.id) subtitle.text = subtitleFor(site)
+                    rebuildDrawer()
+                    showAccounts(site, back)
+                }
+            })
+            if (account.id != "utama") {
+                body.addView(actionButton("Hapus akun: " + account.label) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Hapus " + account.label + "?")
+                        .setMessage(
+                            "Login " + site.name + " di akun ini dihapus dari " +
+                                "HP. Akun lain tidak berubah."
+                        )
+                        .setNegativeButton("Batal", null)
+                        .setPositiveButton("Hapus") { _, _ ->
+                            deleteAccount(site, account, back)
+                        }
+                        .show()
+                })
+            }
+        }
+        if (accounts.size < 5) {
+            body.addView(actionButton("+ Tambah akun " + site.name, primary = true) {
+                if (!multiProfileSupported()) {
+                    toast("WebView belum mendukung multi-profile")
+                    return@actionButton
+                }
+                inputDialog(
+                    "Tambah akun " + site.name, "Nama akun",
+                    "Akun " + (accounts.size + 1)
+                ) { raw ->
+                    val label = raw.trim().take(24)
+                        .ifEmpty { "Akun " + (accounts.size + 1) }
+                    val account = SnsAccount(
+                        "a" + System.currentTimeMillis().toString(36), label
+                    )
+                    saveAccounts(site, accountsFor(site) + account)
+                    setActiveAccount(site, account)
+                    hideOverlay()
+                    select(site, load = true)
+                    toast("Login " + site.name + " sebagai " + label)
+                }
+            })
+        } else {
+            body.addView(panelDesc("Maksimal 5 akun per SNS."))
+        }
+        showOverlay(shell)
+    }
+
+    private fun deleteAccount(site: Sns, account: SnsAccount, back: (() -> Unit)?) {
+        val profileName = profileNameFor(site, account)
+        val wasActive = activeAccount(site).id == account.id
+        saveAccounts(site, accountsFor(site).filter { it.id != account.id })
+        if (wasActive) {
+            setActiveAccount(site, SnsAccount("utama", "Akun 1"))
+            if (current.id == site.id) select(site, load = true)
+        }
+        destroyCachedWebView(profileName)
+        val deleted = multiProfileSupported() && runCatching {
+            val store = ProfileStore.getInstance()
+            store.getProfile(profileName) == null || store.deleteProfile(profileName)
+        }.getOrDefault(false)
+        if (!deleted && multiProfileSupported()) {
+            // Profil yang sudah terlanjur dimuat proses ini baru bisa
+            // dihapus bersih sesudah app restart.
+            val pending = runCatching {
+                val arr = JSONArray(prefStr("pending_profile_deletes", "[]"))
+                (0 until arr.length()).map { arr.getString(it) }.toMutableList()
+            }.getOrDefault(mutableListOf())
+            if (!pending.contains(profileName)) pending.add(profileName)
+            setPrefStr("pending_profile_deletes", JSONArray(pending).toString())
+        }
+        rebuildDrawer()
+        toast(
+            if (deleted) "Akun dihapus"
+            else "Akun dihapus, data profil dibersihkan saat app restart"
+        )
+        showAccounts(site, back)
     }
 
     private fun refreshAnon() {
@@ -801,8 +1106,22 @@ class MainActivity : Activity() {
     // OAuth/SSO, kecuali user sengaja memblokirnya) dan di-flush ke disk
     // berkala. Dulu flush hanya di onPause, jadi login lalu app di-update/
     // dibunuh sebelum pause = cookie belum tersimpan = logout sendiri.
+    private fun cookieManagerFor(view: WebView): CookieManager =
+        if (multiProfileSupported()) {
+            runCatching { WebViewCompat.getProfile(view).cookieManager }
+                .getOrDefault(CookieManager.getInstance())
+        } else CookieManager.getInstance()
+
+    private fun activeCookieManager(): CookieManager = cookieManagerFor(web)
+
+    private fun activeWebStorage(): WebStorage =
+        if (multiProfileSupported()) {
+            runCatching { WebViewCompat.getProfile(web).webStorage }
+                .getOrDefault(WebStorage.getInstance())
+        } else WebStorage.getInstance()
+
     private fun applyCookiePolicy(view: WebView) {
-        val cm = CookieManager.getInstance()
+        val cm = cookieManagerFor(view)
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(view, !prefBool("privacy_3p_cookies", false))
     }
@@ -811,7 +1130,10 @@ class MainActivity : Activity() {
         val now = android.os.SystemClock.elapsedRealtime()
         if (!force && now - lastCookieFlushMs < 3000) return
         lastCookieFlushMs = now
-        runCatching { CookieManager.getInstance().flush() }
+        runCatching {
+            CookieManager.getInstance().flush()
+            webCache.values.forEach { cookieManagerFor(it).flush() }
+        }
     }
 
     private fun configureWebSettings(view: WebView) {
@@ -877,8 +1199,33 @@ class MainActivity : Activity() {
     private fun sameSite(a: String, b: String): Boolean =
         a == b || registrableDomain(a) == registrableDomain(b)
 
+    // Request media (file video/audio + playlist HLS/DASH) tidak pernah
+    // diblokir: CDN video pihak ketiga situs streaming/dewasa sering masuk
+    // EasyList/EasyPrivacy, dan sekali segmen/playlist kena blokir player
+    // mati total (layar hitam / error) walau halamannya sendiri lolos.
+    private fun isMediaRequest(request: WebResourceRequest): Boolean {
+        val path = request.url.path?.lowercase().orEmpty()
+        val exts = listOf(
+            ".mp4", ".m4v", ".webm", ".mov", ".m3u8", ".mpd", ".ts", ".m4s",
+            ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav"
+        )
+        if (exts.any { path.endsWith(it) }) return true
+        for ((k, v) in request.requestHeaders) {
+            val value = v.lowercase()
+            if (k.equals("Accept", true) &&
+                (value.startsWith("video/") || value.startsWith("audio/") ||
+                    "mpegurl" in value || "dash+xml" in value)
+            ) return true
+            if (k.equals("Sec-Fetch-Dest", true) &&
+                (value == "video" || value == "audio")
+            ) return true
+        }
+        return false
+    }
+
     private fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
         if (request.isForMainFrame) return null
+        if (isMediaRequest(request)) return null
         val host = request.url.host?.lowercase() ?: return null
         val pageHost = pageHostCached
         // Jangan blokir satu domain yang sama (same-site): API SNS hidup di
@@ -977,14 +1324,11 @@ class MainActivity : Activity() {
                 .setMessage(
                     hostOf(failing) + "\n" +
                         (error.description?.toString() ?: "Kesalahan jaringan") +
-                        "\nCek koneksi, atau matikan AdBlock/Privacy untuk situs ini bila perlu."
+                        "\nCek koneksi, atau matikan AdBlock/Privacy untuk situs ini bila perlu." +
+                        "\nBila situs diblokir ISP, coba lewat Proxy Extension atau VPN."
                 )
                 .setNegativeButton("Tutup", null)
-                .setNeutralButton("Buka di browser lain") { _, _ ->
-                    runCatching {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(failing)))
-                    }
-                }
+                .setNeutralButton("Lewat Proxy") { _, _ -> showProxyExtension() }
                 .setPositiveButton("Coba lagi") { _, _ -> view.loadUrl(failing) }
                 .show()
         }
@@ -1054,7 +1398,9 @@ class MainActivity : Activity() {
             }
 
             override fun onReceivedTitle(view: WebView, title: String?) {
-                if (!popup && !title.isNullOrBlank()) subtitle.text = title
+                if (!popup && !title.isNullOrBlank()) subtitle.text = title +
+                    if (isSns(current) && accountsFor(current).size > 1)
+                        " • " + activeAccount(current).label else ""
             }
 
             override fun onCreateWindow(
@@ -1062,6 +1408,12 @@ class MainActivity : Activity() {
                 resultMsg: android.os.Message
             ): Boolean {
                 if (!prefBool("compat_popups", true)) return false
+                // Popunder iklan situs video/dewasa membuka jendela tanpa
+                // ketukan dan menutupi player. Popup sah (OAuth, bayar,
+                // target=_blank) lahir dari ketukan user.
+                if (!isUserGesture && !isDialog &&
+                    prefBool("compat_popunder", true)
+                ) return false
                 val child = WebView(this@MainActivity).apply {
                     configureWebSettings(this)
                     applyCookiePolicy(this)
@@ -1077,6 +1429,11 @@ class MainActivity : Activity() {
                 resultMsg.sendToTarget()
                 return true
             }
+
+            override fun getDefaultVideoPoster(): Bitmap =
+                Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.BLACK)
+                }
 
             override fun onCloseWindow(window: WebView) {
                 if (popup) closePopup()
@@ -1376,7 +1733,7 @@ class MainActivity : Activity() {
                     .setDestinationInExternalPublicDir(
                         Environment.DIRECTORY_DOWNLOADS, name
                     )
-                CookieManager.getInstance().getCookie(url)?.let {
+                activeCookieManager().getCookie(url)?.let {
                     req.addRequestHeader("Cookie", it)
                 }
                 if (!userAgent.isNullOrBlank()) {
@@ -1475,6 +1832,22 @@ class MainActivity : Activity() {
 
     private fun injectExtensions(target: WebView = web) {
         val scripts = mutableListOf<String>()
+        // Player video situs streaming/dewasa: paksa inline (tidak lompat
+        // fullscreen sendiri) + preload metadata supaya durasi/thumbnail
+        // muncul dan tombol play langsung responsif.
+        scripts.add(
+            "if(!window.__moraVideoFix){window.__moraVideoFix=1;" +
+            "var fix=function(root){var vs=(root&&root.querySelectorAll)?root.querySelectorAll('video'):[];" +
+            "for(var i=0;i<vs.length;i++){vs[i].setAttribute('playsinline','');" +
+            "vs[i].setAttribute('webkit-playsinline','');" +
+            "if(!vs[i].getAttribute('preload'))vs[i].setAttribute('preload','metadata');}};" +
+            "fix(document);" +
+            "new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){" +
+            "var ns=ms[i].addedNodes;for(var j=0;j<ns.length;j++){" +
+            "if(ns[j].nodeName==='VIDEO')fix(ns[j].parentNode||document);" +
+            "else if(ns[j].querySelectorAll&&ns[j].querySelector('video'))fix(ns[j]);}}})" +
+            ".observe(document.documentElement,{childList:true,subtree:true});}"
+        )
         if (adblockSiteOn() && prefBool("adblock_cosmetic", true)) {
             scripts.add(
                 "if(!document.getElementById('mora-adblock')){var s=document.createElement('style');s.id='mora-adblock';s.textContent=" + JSONObject.quote(
@@ -1486,7 +1859,10 @@ class MainActivity : Activity() {
         }
         if (privacyOn() && prefBool("privacy_referrer", true)) {
             scripts.add(
-                "if(!document.querySelector('meta[name=referrer]')){var m=document.createElement('meta');m.name='referrer';m.content='no-referrer';" +
+                // strict-origin: CDN video memeriksa referrer host untuk
+                // hotlink protection; no-referrer membuat player ditolak
+                // 403. Origin saja cukup lolos, path halaman tetap privat.
+                "if(!document.querySelector('meta[name=referrer]')){var m=document.createElement('meta');m.name='referrer';m.content='strict-origin-when-cross-origin';" +
                 "document.head&&document.head.appendChild(m);}"
             )
         }
@@ -1859,13 +2235,13 @@ class MainActivity : Activity() {
             "privacy_tracking", true, { showExtensions() }))
         body.addView(toggleRow("Blokir cookie pihak ketiga", "Cookie lintas situs dimatikan",
             "privacy_3p_cookies", false, { showExtensions() }) { on ->
-            CookieManager.getInstance().setAcceptThirdPartyCookies(web, !on)
-            popupWeb?.let { CookieManager.getInstance().setAcceptThirdPartyCookies(it, !on) }
+            webCache.values.forEach { cookieManagerFor(it).setAcceptThirdPartyCookies(it, !on) }
+            popupWeb?.let { cookieManagerFor(it).setAcceptThirdPartyCookies(it, !on) }
             if (on) toast("Cookie pihak ketiga diblokir: login OAuth bisa gagal")
         })
         body.addView(toggleRow("HTTPS upgrade", "http:// otomatis jadi https://",
             "privacy_https", true, { showExtensions() }))
-        body.addView(toggleRow("Referrer protection", "Situs tidak menerima referrer",
+        body.addView(toggleRow("Referrer protection", "Hanya origin yang dikirim, path tetap privat",
             "privacy_referrer", true, { showExtensions() }) { injectExtensions() })
         body.addView(toggleRow("Hapus cookie saat keluar", "Logout semua situs saat app ditutup",
             "privacy_clear_exit", false, { showExtensions() }))
@@ -2468,7 +2844,7 @@ class MainActivity : Activity() {
                 .setTitle(name)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-            val cookie = CookieManager.getInstance().getCookie(url)
+            val cookie = activeCookieManager().getCookie(url)
             if (!cookie.isNullOrBlank()) req.addRequestHeader("Cookie", cookie)
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
             toast("Mengunduh $name")
@@ -2487,7 +2863,7 @@ class MainActivity : Activity() {
                     connectTimeout = 20000; readTimeout = 30000; instanceFollowRedirects = true
                     setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
-                    CookieManager.getInstance().getCookie(pageUrl)?.let { setRequestProperty("Cookie", it) }
+                    activeCookieManager().getCookie(pageUrl)?.let { setRequestProperty("Cookie", it) }
                 }
                 val html = conn.inputStream.bufferedReader().readText().take(3000000)
                 val patterns = listOf(
@@ -2526,7 +2902,7 @@ class MainActivity : Activity() {
         body.addView(actionButton("Inject cookie") {
             inputDialog("Inject Cookie", "name=value; name2=value2", "") { header ->
                 if (header.isBlank()) { toast("Cookie kosong"); return@inputDialog }
-                val cm = CookieManager.getInstance()
+                val cm = activeCookieManager()
                 header.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { pair ->
                     cm.setCookie(currentUrl(), pair + "; Path=/")
                 }
@@ -2547,7 +2923,7 @@ class MainActivity : Activity() {
 
     private fun exportCookies() {
         val host = currentHost()
-        val raw = CookieManager.getInstance().getCookie(currentUrl()).orEmpty()
+        val raw = activeCookieManager().getCookie(currentUrl()).orEmpty()
         if (raw.isBlank()) { toast("Tidak ada cookie di situs ini"); return }
         val sb = StringBuilder("# Netscape HTTP Cookie File\n# MoraNora export $host\n")
         raw.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { pair ->
@@ -2565,7 +2941,7 @@ class MainActivity : Activity() {
     }
 
     private fun clearSiteData() {
-        val host = currentHost(); val cm = CookieManager.getInstance()
+        val host = currentHost(); val cm = activeCookieManager()
         val raw = cm.getCookie(currentUrl()).orEmpty()
         raw.split(';').map { it.trim().substringBefore('=') }.filter { it.isNotEmpty() }.forEach { name ->
             listOf(host, ".$host").forEach { domain ->
@@ -2573,7 +2949,7 @@ class MainActivity : Activity() {
             }
         }
         cm.flush()
-        runCatching { WebStorage.getInstance().deleteOrigin(Uri.parse(currentUrl()).scheme + "://" + host) }
+        runCatching { activeWebStorage().deleteOrigin(Uri.parse(currentUrl()).scheme + "://" + host) }
         web.clearCache(true); web.clearHistory()
         toast("Data $host dibersihkan"); hideOverlay(); web.reload()
     }
@@ -2601,7 +2977,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.8") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.9") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -2633,6 +3009,8 @@ class MainActivity : Activity() {
             web.settings.setSupportMultipleWindows(on)
             web.settings.javaScriptCanOpenWindowsAutomatically = on
         })
+        body.addView(toggleRow("Blokir popunder", "Popup tanpa ketukan ditolak, player tidak tertutup iklan", "compat_popunder", true,
+            { showPreferences() }))
         body.addView(toggleRow("Mixed content", "Aset http di halaman https tetap dimuat", "compat_mixed", true,
             { showPreferences() }) { on ->
             web.settings.mixedContentMode = if (on)
@@ -2767,7 +3145,21 @@ class MainActivity : Activity() {
     private fun showProfiles() {
         val (shell, body) = panelShell("Profiles & Sessions") { showSettings() }
         val active = prefStr("active_profile", "Utama")
-        body.addView(panelDesc("Tiap profil cookie dan storage terpisah. Ganti profil me-restart app."))
+        body.addView(sectionLabel("Multi-akun per SNS"))
+        body.addView(panelDesc(
+            "Akun 1/2/3 per SNS dengan cookie dan storage terpisah, ganti " +
+                "tanpa logout dan tanpa restart. Juga bisa dari chip akun " +
+                "atau tekan lama SNS di drawer."
+        ))
+        SNS_LIST.forEach { site ->
+            body.addView(settingRow(
+                site.name.first().uppercase(), site.name,
+                "Aktif: " + activeAccount(site).label,
+                accountsFor(site).size.toString() + " akun"
+            ) { showAccounts(site) { showProfiles() } })
+        }
+        body.addView(sectionLabel("Profil global"))
+        body.addView(panelDesc("Tiap profil global cookie dan storage terpisah. Ganti profil global me-restart app."))
         profileNames().forEach { name ->
             body.addView(settingRow("○", name, if (name == active) "Profil aktif" else "Ketuk untuk pakai",
                 if (name == active) "●" else "") {
@@ -2837,11 +3229,11 @@ class MainActivity : Activity() {
         val root = JSONObject()
         val p = JSONObject()
         prefs().all.forEach { (k, v) ->
-            if (!k.startsWith("proxy_")) {
+            if (!k.startsWith("proxy_") && k != "pending_profile_deletes") {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.8").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.9").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -2857,7 +3249,7 @@ class MainActivity : Activity() {
             val keys = p.keys()
             while (keys.hasNext()) {
                 val k = keys.next(); val o = p.getJSONObject(k)
-                if (k.startsWith("proxy_")) continue
+                if (k.startsWith("proxy_") || k == "pending_profile_deletes") continue
                 when (o.optString("t")) {
                     "Boolean" -> editor.putBoolean(k, o.optString("v").toBoolean())
                     "Integer" -> editor.putInt(k, o.optString("v").toIntOrNull() ?: 0)
@@ -2874,7 +3266,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.8"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.9"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -2894,6 +3286,8 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.9 — Player video situs streaming/dewasa jalan: request media (mp4/m3u8/segmen) tidak lagi diblokir AdBlock/Privacy, referrer jadi origin saja supaya CDN video tidak menolak 403, popunder tanpa ketukan ditolak agar player tidak tertutup iklan, video dipaksa inline + preload, dialog gagal muat menawarkan Proxy Extension bila situs diblokir ISP.\n\n" +
+            "mora.9 — Multi-akun per SNS: Akun 1/2/3 (maks 5) per SNS, cookie + storage terpisah via multi-profile WebView, ganti dari chip akun/tekan lama di drawer atau Settings > Profiles & Sessions, tanpa logout dan tanpa restart. Akun 1 memakai login yang sudah ada. Tambah/ubah nama/hapus akun; hapus akun membersihkan data profilnya. WebView lama tanpa multi-profile hanya bisa Akun 1.\n\n" +
             "mora.8 — Menu ⋮ simple: 4 aksi cepat + 5 baris. Sesi login awet: cookie di-flush tiap halaman selesai, AdBlock/Privacy tidak lagi memblokir API satu domain (graph.facebook.com dsb), UA tidak ganti di tengah sesi, hapus-cookie-saat-keluar hanya saat app benar-benar ditutup.\n\n" +
             "mora.7 — Proxy Extension bawaan: cari + tes proxy HTTP gratis elite/SSL, fallback 3 server, proxy manual HTTP/SOCKS5, browser-only tanpa izin VPN. Proxy publik tidak dipercaya untuk login.\n\n" +
             "mora.6 — Mode 120 Hz (refresh rate tertinggi) + frame meter fps/p50, VPN WireGuard built-in (import config .conf/paste, connect/disconnect, status), scroll WebView tanpa overscroll/scrollbar. Server VPN tidak dibundel: pakai config provider/server sendiri.\n\n" +
@@ -3019,17 +3413,28 @@ class MainActivity : Activity() {
         closePopup()
         filePathCallback?.onReceiveValue(null); filePathCallback = null
         pendingPermission?.deny(); pendingPermission = null
-        if (::web.isInitialized) {
-            web.stopLoading()
-            (web.parent as? ViewGroup)?.removeView(web)
-            web.destroy()
+        // Flush semua profil akun sebelum WebView dihancurkan.
+        flushCookies(force = true)
+        webCache.values.toList().forEach { view ->
+            view.stopLoading()
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroy()
         }
+        webCache.clear()
         // Hapus cookie hanya bila user benar-benar menutup app, bukan saat
         // rotasi/recreate/update. Dulu onDestroy apa pun = logout semua.
         if (isFinishing && prefBool("privacy_clear_exit", false)) {
             runCatching {
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
+                // Semua profil akun, bukan cuma profil utama.
+                val managers = mutableSetOf(CookieManager.getInstance())
+                webCache.values.forEach { managers.add(cookieManagerFor(it)) }
+                if (multiProfileSupported()) {
+                    ProfileStore.getInstance().allProfileNames.forEach { name ->
+                        ProfileStore.getInstance().getProfile(name)
+                            ?.let { managers.add(it.cookieManager) }
+                    }
+                }
+                managers.forEach { it.removeAllCookies(null); it.flush() }
             }
         } else flushCookies(force = true)
         super.onDestroy()
