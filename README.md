@@ -70,6 +70,10 @@ Kode ditulis ulang, bukan salinan source upstream.
   config provider/server sendiri, mis. Proton VPN free); private key
   hanya tersimpan lokal. APK membesar karena native WireGuard.
 
+- mora.11: icon launcher background tactical camo (olive/cokelat/hitam)
+  ala Discord, foreground pesut tengkorak koboy transparan dengan
+  outline gelap + shadow, lebih tegas di launcher.
+
 - mora.10: panel akun tidak lagi stuck di belakang drawer (drawer
   ditutup sebelum panel akun dibuka, overlay elevation di atas
   drawer), buka drawer tanpa bangun ulang isi, animasi drawer lama

@@ -3004,7 +3004,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.10") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.11") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -3260,7 +3260,7 @@ class MainActivity : Activity() {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.10").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.11").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -3293,7 +3293,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.10"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.11"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -3313,6 +3313,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.11 — Icon baru: background tactical camo ala Discord, pesut tengkorak koboy diberi outline gelap + shadow supaya lebih tegas dan terbaca di launcher.\n\n" +
             "mora.10 — Panel akun tidak lagi stuck di belakang drawer: drawer ditutup sebelum panel akun dibuka dan overlay selalu di atas drawer. Buka drawer tanpa bangun ulang isi (animasi murni), animasi lama dibatalkan supaya tidak nyangkut, refresh rate 120 Hz diterapkan ulang tiap kembali ke app, cookie login di-flush juga saat sistem mau membunuh proses. Login tetap tersimpan sesudah keluar/update APK (selama tidak uninstall/hapus data).\n\n" +
             "mora.9 — Player video situs streaming/dewasa jalan: request media (mp4/m3u8/segmen) tidak lagi diblokir AdBlock/Privacy, referrer jadi origin saja supaya CDN video tidak menolak 403, popunder tanpa ketukan ditolak agar player tidak tertutup iklan, video dipaksa inline + preload, dialog gagal muat menawarkan Proxy Extension bila situs diblokir ISP.\n\n" +
             "mora.9 — Multi-akun per SNS: Akun 1/2/3 (maks 5) per SNS, cookie + storage terpisah via multi-profile WebView, ganti dari chip akun/tekan lama di drawer atau Settings > Profiles & Sessions, tanpa logout dan tanpa restart. Akun 1 memakai login yang sudah ada. Tambah/ubah nama/hapus akun; hapus akun membersihkan data profilnya. WebView lama tanpa multi-profile hanya bisa Akun 1.\n\n" +
