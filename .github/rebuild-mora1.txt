@@ -1,2 +1,3 @@
 Rebuild MoraNora 0.1.0-mora.11 icon tactical camo 2026-12-29
 Retrigger: build sebelumnya gagal transient Kotlin plugin fetch (UnknownPluginException), versi tetap mora.11
+Rebuild MoraNora 0.1.0-mora.12 icon safe-zone inset 2026-12-29

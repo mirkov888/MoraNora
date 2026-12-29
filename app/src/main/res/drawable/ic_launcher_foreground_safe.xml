@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Foreground adaptive icon diperkecil 15% tiap sisi supaya pesut
+     tengkorak masuk safe-zone (66dp dari 108dp) dan tidak kepotong
+     mask bulat/squircle launcher. Aset PNG asli tidak diubah, jadi
+     icon di header/drawer app tetap ukuran semula. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_foreground"
+    android:inset="15%" />
