@@ -31,9 +31,12 @@ pub fn sns_by_host(host: &str) -> Option<&'static Sns> {
     SNS_LIST.iter().find(|s| h == s.host || h.ends_with(&format!(".{}", s.host)))
 }
 
+// Hanya parameter tracking yang tidak ambigu. Kunci generik seperti
+// "s", "t", "si", "feature" TIDAK dibuang: di banyak situs itu token
+// sesi/tanda tangan, membuangnya bikin login gagal / logout sendiri.
 const TRACKING_PARAMS: &[&str] = &[
-    "fbclid", "gclid", "dclid", "msclkid", "igshid", "igsh", "si", "feature",
-    "ref_src", "ref_url", "s", "t", "mc_cid", "mc_eid", "_ga", "yclid",
+    "fbclid", "gclid", "dclid", "msclkid", "igshid", "igsh",
+    "ref_src", "ref_url", "mc_cid", "mc_eid", "_ga", "yclid",
     "twclid", "ttclid", "li_fat_id", "mibextid", "rdt_cid", "share_id",
 ];
 
@@ -134,7 +137,7 @@ mod tests {
     fn clean_tracking() {
         assert_eq!(
             clean_url("https://x.com/a/status/1?s=20&t=abc&utm_source=share"),
-            "https://x.com/a/status/1"
+            "https://x.com/a/status/1?s=20&t=abc"
         );
         assert_eq!(
             clean_url("https://www.instagram.com/p/ABC/?igshid=xyz&hl=id#frag"),

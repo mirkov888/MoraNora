@@ -76,3 +76,13 @@ Kode ditulis ulang, bukan salinan source upstream.
   server tercepat yang lolos tes HTTPS), proxy manual HTTP/SOCKS5,
   cek IP, matikan/hapus. Proxy publik tidak aman untuk login/bayar;
   untuk akun pakai WireGuard tepercaya. Proxy tidak ikut backup.
+
+- mora.8: menu titik tiga simple (4 aksi cepat Reload/Open URL/
+  Bookmark/Share + Desktop site, Block ads, Extensions, Tools,
+  Settings; Zoom di Preferences, Proxy/VPN di Extensions, Scroll to
+  top/Add to Home screen di Tools). Sesi login awet: cookie di-flush
+  tiap halaman selesai + saat stop, AdBlock/Privacy tidak memblokir
+  API satu domain yang sama (graph.facebook.com dsb), UA tidak ganti
+  di tengah sesi, parameter generik s/t/si/feature tidak lagi dibuang
+  dari URL, hapus-cookie-saat-keluar hanya saat app benar-benar
+  ditutup (bukan rotasi/recreate). Prefs di-cache.

@@ -115,6 +115,8 @@ class MainActivity : Activity() {
     }
     private lateinit var rootFrame: FrameLayout
     @Volatile private var pageHostCached = ""
+    private var lastCookieFlushMs = 0L
+    private var lastAppliedUa: String? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -379,10 +381,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             configureWebSettings(this)
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(
-                this, !prefBool("privacy_3p_cookies", false)
-            )
+            applyCookiePolicy(this)
             webChromeClient = makeChromeClient(popup = false)
             webViewClient = makeWebClient(popup = false)
             addJavascriptInterface(BlobBridge(), "MoraBlob")
@@ -757,7 +756,7 @@ class MainActivity : Activity() {
             .putString("last_id", sns.id).apply()
         rebuildDrawer()
         closeDrawer()
-        if (load) web.loadUrl(sns.home)
+        if (load) { applyDesktopFor(sns.home); web.loadUrl(sns.home) }
     }
 
     private fun refreshAnon() {
@@ -798,6 +797,23 @@ class MainActivity : Activity() {
     // DRM Widevine L1, plugin). Sisanya ditutup di sini: popup OAuth,
     // upload file, fullscreen video, kamera/mikrofon/lokasi, dialog JS,
     // skema aplikasi lain, mixed content, unduhan blob/data, error page.
+    // Sesi login: cookie harus diterima (termasuk pihak ketiga untuk
+    // OAuth/SSO, kecuali user sengaja memblokirnya) dan di-flush ke disk
+    // berkala. Dulu flush hanya di onPause, jadi login lalu app di-update/
+    // dibunuh sebelum pause = cookie belum tersimpan = logout sendiri.
+    private fun applyCookiePolicy(view: WebView) {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(view, !prefBool("privacy_3p_cookies", false))
+    }
+
+    private fun flushCookies(force: Boolean = false) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && now - lastCookieFlushMs < 3000) return
+        lastCookieFlushMs = now
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
     private fun configureWebSettings(view: WebView) {
         view.setBackgroundColor(Color.BLACK)
         view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -848,15 +864,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun registrableDomain(host: String): String {
+        val parts = host.lowercase().trim('.').split('.').filter { it.isNotEmpty() }
+        if (parts.size <= 2) return parts.joinToString(".")
+        // co.id / com.br / co.uk dsb: domain registrable 3 label.
+        val secondLevel = setOf("co", "com", "net", "org", "ac", "gov", "sch", "or", "go")
+        return if (parts[parts.size - 2] in secondLevel && parts.last().length == 2)
+            parts.takeLast(3).joinToString(".")
+        else parts.takeLast(2).joinToString(".")
+    }
+
+    private fun sameSite(a: String, b: String): Boolean =
+        a == b || registrableDomain(a) == registrableDomain(b)
+
     private fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
         if (request.isForMainFrame) return null
         val host = request.url.host?.lowercase() ?: return null
         val pageHost = pageHostCached
-        // Jangan blokir first-party: situsnya sendiri tidak boleh rusak
-        // hanya karena domainnya masuk list.
-        if (pageHost.isNotEmpty() &&
-            (host == pageHost || host.endsWith(".$pageHost") || pageHost.endsWith(".$host"))
-        ) return null
+        // Jangan blokir satu domain yang sama (same-site): API SNS hidup di
+        // subdomain lain (graph.facebook.com dari m.facebook.com,
+        // api.instagram.com, dst). Dulu itu ikut terblokir AdBlock/Privacy
+        // sehingga refresh sesi gagal dan akun ter-logout sendiri.
+        if (pageHost.isNotEmpty() && sameSite(host, pageHost)) return null
         val adHit = adblockOn() && !prefBool("adblock_off_$pageHost", false) &&
             (RustCore.isAdHost(host) || domainHit(host, adDomains))
         val trackerHit = privacyOn() &&
@@ -928,8 +957,11 @@ class MainActivity : Activity() {
             if (!popup) {
                 pageHostCached = hostOf(url).lowercase()
                 progressBar.visibility = View.GONE
-                applyDesktop()
             }
+            // Cookie login yang baru diset halaman ini langsung disimpan.
+            // UA TIDAK diubah di sini: ganti UA di tengah sesi membuat
+            // sebagian SNS menganggap sesi tidak valid lalu logout.
+            flushCookies()
             injectCss(view); injectExtensions(view)
         }
 
@@ -1032,9 +1064,7 @@ class MainActivity : Activity() {
                 if (!prefBool("compat_popups", true)) return false
                 val child = WebView(this@MainActivity).apply {
                     configureWebSettings(this)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(
-                        this, !prefBool("privacy_3p_cookies", false)
-                    )
+                    applyCookiePolicy(this)
                     webChromeClient = makeChromeClient(popup = true)
                     webViewClient = makeWebClient(popup = true)
                     setDownloadListener { url, ua, disposition, mime, _ ->
@@ -1364,7 +1394,9 @@ class MainActivity : Activity() {
 
 
     // ---------- Prefs / extension state ----------
-    private fun prefs() = getSharedPreferences("mora_nora", MODE_PRIVATE)
+    private var prefsCache: android.content.SharedPreferences? = null
+    private fun prefs(): android.content.SharedPreferences =
+        prefsCache ?: getSharedPreferences("mora_nora", MODE_PRIVATE).also { prefsCache = it }
     private fun prefBool(key: String, def: Boolean): Boolean = prefs().getBoolean(key, def)
     private fun setPrefBool(key: String, v: Boolean) { prefs().edit().putBoolean(key, v).apply() }
     private fun prefStr(key: String, def: String): String = prefs().getString(key, def) ?: def
@@ -1531,7 +1563,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             isClickable = true; isFocusable = true
             setPadding(dp(14), 0, dp(14), 0)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(54))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(50))
             setOnClickListener { click() }
         }
         row.addView(TextView(this).apply {
@@ -1629,43 +1661,70 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------- Menu ⋮ (seperti screenshot) ----------
+    // ---------- Menu ⋮ simple ----------
+    // 4 aksi cepat di atas, lalu 5 baris saja. Zoom ada di
+    // Settings > Preferences, Proxy/VPN di Extensions, Scroll to top +
+    // Add to Home screen di Tools.
+    private fun quickAction(icon: String, label: String, click: () -> Unit): LinearLayout {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true; isFocusable = true
+            contentDescription = label
+            background = rounded(Color.rgb(30, 30, 30), 16)
+            setPadding(dp(4), dp(10), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginStart = dp(3); marginEnd = dp(3)
+            }
+            setOnClickListener { click() }
+        }
+        cell.addView(TextView(this).apply {
+            text = icon; textSize = 20f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+        })
+        cell.addView(TextView(this).apply {
+            text = label; textSize = 11f; gravity = Gravity.CENTER
+            setTextColor(Color.rgb(200, 200, 200)); maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        return cell
+    }
+
     private fun showOverflowMenu() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(Color.rgb(22, 22, 22), 20, Color.rgb(48, 48, 48))
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(dp(8), dp(10), dp(8), dp(8))
             elevation = dp(14).toFloat()
         }
-        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(list); panel.addView(scroll)
-        fun add(row: View) { list.addView(row) }
-        add(menuRow("↻", "Reload") { hideOverlay(); web.reload() })
-        add(menuRow("↑", "Scroll to top") {
-            hideOverlay(); web.evaluateJavascript("window.scrollTo(0,0)", null)
-        })
-        add(menuRow("◎", "Open URL") { hideOverlay(); showOpenUrl() })
+        val quick = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+        }
+        quick.addView(quickAction("↻", "Reload") { hideOverlay(); web.reload() })
+        quick.addView(quickAction("◎", "Open URL") { hideOverlay(); showOpenUrl() })
+        quick.addView(quickAction("⚑", "Bookmark") { hideOverlay(); addBookmark() })
+        quick.addView(quickAction("↗", "Share") { hideOverlay(); shareCurrent() })
+        panel.addView(quick)
+        panel.addView(divider())
         val desktop = prefBool("desktop_" + currentHost(), prefBool("desktop_default", false))
-        add(menuRow("▭", "Desktop site", if (desktop) "On" else "Off") {
+        panel.addView(menuRow("▭", "Desktop site", if (desktop) "On" else "Off") {
             setPrefBool("desktop_" + currentHost(), !desktop)
             applyDesktop(); hideOverlay(); web.reload()
         })
-        add(menuRow("⛨", "Block ads on this site", if (adblockSiteOn()) "On" else "Off") {
+        panel.addView(menuRow("⛨", "Block ads", if (adblockSiteOn()) "On" else "Off") {
             setPrefBool("adblock_off_" + currentHost(), adblockSiteOn())
             toast(if (adblockSiteOn()) "AdBlock nyala di situs ini" else "AdBlock mati di situs ini")
             showOverflowMenu()
         })
-        add(menuRow("⌕", "Zoom", prefInt("zoom", 100).toString() + "%") { showZoom() })
-        add(menuRow("⚑", "Add bookmark") { hideOverlay(); addBookmark() })
-        add(menuRow("↗", "Share") { hideOverlay(); shareCurrent() })
-        add(menuRow("⇱", "Add to Home screen") { hideOverlay(); addHomeShortcut() })
-        list.addView(divider())
-        add(menuRow("▣", "Extensions") { showExtensions() })
-        add(menuRow("⇄", "Proxy Extension", proxyStatusLabel()) { showProxyExtension() })
-        add(menuRow("⛉", "VPN", vpnStatusLabel()) { showVpn() })
-        add(menuRow("⚒", "Tools") { showTools("download") })
-        add(menuRow("⚙", "Settings") { showSettings() })
+        val extValue = when {
+            proxyStatusLabel() == "On" -> "Proxy On"
+            vpnStatusLabel() == "On" -> "VPN On"
+            else -> if (adblockOn()) "On" else "Off"
+        }
+        panel.addView(menuRow("▣", "Extensions", extValue) { showExtensions() })
+        panel.addView(menuRow("⚒", "Tools") { showTools("download") })
+        panel.addView(menuRow("⚙", "Settings") { showSettings() })
         showOverlay(panel, rightTop = true)
     }
 
@@ -1721,11 +1780,28 @@ class MainActivity : Activity() {
         manager.requestPinShortcut(info, null)
     }
 
-    private fun applyDesktop() {
-        val desktop = prefBool("desktop_" + currentHost(), prefBool("desktop_default", false))
-        web.settings.userAgentString = if (desktop)
+    private fun applyDesktopFor(url: String) {
+        val host = hostOf(url).lowercase()
+        val desktop = prefBool("desktop_$host", prefBool("desktop_default", false))
+        val ua = if (desktop)
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         else defaultUserAgent
+        if (ua != null && ua != lastAppliedUa) {
+            web.settings.userAgentString = ua
+            lastAppliedUa = ua
+        }
+    }
+
+    private fun applyDesktop() {
+        val desktop = prefBool("desktop_" + currentHost(), prefBool("desktop_default", false))
+        val ua = if (desktop)
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+        else defaultUserAgent
+        // Hanya sentuh UA bila benar-benar berubah; UA stabil = sesi awet.
+        if (ua != null && ua != lastAppliedUa) {
+            web.settings.userAgentString = ua
+            lastAppliedUa = ua
+        }
         web.settings.loadWithOverviewMode = true
         web.settings.useWideViewPort = true
     }
@@ -1760,6 +1836,7 @@ class MainActivity : Activity() {
         val (shell, body) = panelShell("Extensions") { showSettings() }
         body.addView(sectionLabel("Proxy"))
         body.addView(settingRow("⇄", "Proxy Extension", "Proxy gratis browser-only, tanpa izin VPN.", proxyStatusLabel()) { showProxyExtension() })
+        body.addView(settingRow("⛉", "VPN", "WireGuard built-in, import config sendiri.", vpnStatusLabel()) { showVpn() })
         body.addView(sectionLabel("AdBlock"))
         body.addView(toggleRow("AdBlock", "Blokir domain iklan EasyList + host bawaan Rust",
             "ext_adblock", true, { showExtensions() }))
@@ -1783,6 +1860,8 @@ class MainActivity : Activity() {
         body.addView(toggleRow("Blokir cookie pihak ketiga", "Cookie lintas situs dimatikan",
             "privacy_3p_cookies", false, { showExtensions() }) { on ->
             CookieManager.getInstance().setAcceptThirdPartyCookies(web, !on)
+            popupWeb?.let { CookieManager.getInstance().setAcceptThirdPartyCookies(it, !on) }
+            if (on) toast("Cookie pihak ketiga diblokir: login OAuth bisa gagal")
         })
         body.addView(toggleRow("HTTPS upgrade", "http:// otomatis jadi https://",
             "privacy_https", true, { showExtensions() }))
@@ -2351,6 +2430,15 @@ class MainActivity : Activity() {
     }
 
     private fun buildDownloadTab(body: LinearLayout) {
+        body.addView(panelTitle("Halaman ini"))
+        body.addView(actionButton("Scroll to top") {
+            hideOverlay(); web.evaluateJavascript("window.scrollTo(0,0)", null)
+        })
+        body.addView(actionButton("Add to Home screen") { hideOverlay(); addHomeShortcut() })
+        body.addView(actionButton("Zoom " + prefInt("zoom", 100) + "%") { showZoom() })
+        body.addView(divider().apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(22)
+        })
         body.addView(panelTitle("Download video"))
         body.addView(panelDesc("Support Facebook, Instagram, TikTok and X"))
         val (box1, urlInput) = labeledInput("URL", "https://www.instagram.com/:user/reel/:id", currentUrl())
@@ -2513,7 +2601,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.7") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.8") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -2753,7 +2841,7 @@ class MainActivity : Activity() {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.7").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.8").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -2786,7 +2874,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.7"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.8"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -2806,6 +2894,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.8 — Menu ⋮ simple: 4 aksi cepat + 5 baris. Sesi login awet: cookie di-flush tiap halaman selesai, AdBlock/Privacy tidak lagi memblokir API satu domain (graph.facebook.com dsb), UA tidak ganti di tengah sesi, hapus-cookie-saat-keluar hanya saat app benar-benar ditutup.\n\n" +
             "mora.7 — Proxy Extension bawaan: cari + tes proxy HTTP gratis elite/SSL, fallback 3 server, proxy manual HTTP/SOCKS5, browser-only tanpa izin VPN. Proxy publik tidak dipercaya untuk login.\n\n" +
             "mora.6 — Mode 120 Hz (refresh rate tertinggi) + frame meter fps/p50, VPN WireGuard built-in (import config .conf/paste, connect/disconnect, status), scroll WebView tanpa overscroll/scrollbar. Server VPN tidak dibundel: pakai config provider/server sendiri.\n\n" +
             "mora.5 — Kompatibilitas website seluas mungkin: popup OAuth, upload file, " +
@@ -2907,7 +2996,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::web.isInitialized) web.onResume()
+        if (::web.isInitialized) { applyCookiePolicy(web); web.onResume() }
         usageHandler.removeCallbacks(usageRunnable)
         usageHandler.postDelayed(usageRunnable, 30000)
         if (::frameMeter.isInitialized) updateFrameMeter()
@@ -2917,8 +3006,13 @@ class MainActivity : Activity() {
         stopFrameMeter()
         usageHandler.removeCallbacks(usageRunnable)
         if (::web.isInitialized) web.onPause()
-        CookieManager.getInstance().flush()
+        flushCookies(force = true)
         super.onPause()
+    }
+
+    override fun onStop() {
+        flushCookies(force = true)
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -2930,12 +3024,14 @@ class MainActivity : Activity() {
             (web.parent as? ViewGroup)?.removeView(web)
             web.destroy()
         }
-        if (prefBool("privacy_clear_exit", false)) {
+        // Hapus cookie hanya bila user benar-benar menutup app, bukan saat
+        // rotasi/recreate/update. Dulu onDestroy apa pun = logout semua.
+        if (isFinishing && prefBool("privacy_clear_exit", false)) {
             runCatching {
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
             }
-        }
+        } else flushCookies(force = true)
         super.onDestroy()
     }
 
