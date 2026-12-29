@@ -1,1 +1,1 @@
-Rebuild MoraNora 0.1.0-mora.2 fix progressBackgroundDrawable 2026-12-28
+Rebuild MoraNora 0.1.0-mora.5 fix setOffscreenPreRaster WebSettings + webViewClient non-null 2026-12-28

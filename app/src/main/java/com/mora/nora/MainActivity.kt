@@ -765,8 +765,9 @@ class MainActivity : Activity() {
         view.setBackgroundColor(Color.BLACK)
         view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
-        view.setOffscreenPreRaster(true)
         view.settings.apply {
+            // setOffscreenPreRaster milik WebSettings, bukan WebView.
+            setOffscreenPreRaster(true)
             javaScriptEnabled = prefBool("pref_js", true)
             domStorageEnabled = true
             databaseEnabled = true
@@ -1211,7 +1212,8 @@ class MainActivity : Activity() {
         popupHolder = null
         rootFrame.removeView(holder)
         popupWeb?.apply {
-            stopLoading(); webChromeClient = null; webViewClient = null
+            // webViewClient non-null di Kotlin: reset pakai client kosong.
+            stopLoading(); webChromeClient = null; webViewClient = WebViewClient()
             (parent as? ViewGroup)?.removeView(this); destroy()
         }
         popupWeb = null
