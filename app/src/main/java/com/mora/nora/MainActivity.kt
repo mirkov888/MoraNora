@@ -238,6 +238,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        migrateSessionGuard()
         // Profil terpisah: suffix data WebView harus dipasang sebelum WebView dibuat.
         val activeProfile = prefs().getString("active_profile", "Utama") ?: "Utama"
         if (activeProfile != "Utama" && android.os.Build.VERSION.SDK_INT >= 28) {
@@ -893,7 +894,7 @@ class MainActivity : Activity() {
             }
         }
         if (defaultUserAgent == null) {
-            defaultUserAgent = view.settings.userAgentString?.replace("; wv", "")
+            defaultUserAgent = stableUserAgent(view.settings.userAgentString)
         }
         return view
     }
@@ -1131,6 +1132,35 @@ class MainActivity : Activity() {
     // OAuth/SSO, kecuali user sengaja memblokirnya) dan di-flush ke disk
     // berkala. Dulu flush hanya di onPause, jadi login lalu app di-update/
     // dibunuh sebelum pause = cookie belum tersimpan = logout sendiri.
+    // Sekali jalan mora.13: dua toggle lama ini penyebab logout massal
+    // (hapus cookie saat keluar + blokir cookie pihak ketiga/SSO).
+    // Dimatikan sekali; user tetap bisa menyalakan lagi sadar risiko.
+    private fun migrateSessionGuard() {
+        if (prefBool("session_guard_mora13", false)) return
+        prefs().edit()
+            .putBoolean("privacy_clear_exit", false)
+            .putBoolean("privacy_3p_cookies", false)
+            .putBoolean("session_guard_mora13", true)
+            .commit()
+    }
+
+    // UA mobile dibekukan dari pemakaian pertama. Update System WebView
+    // mengganti versi Chrome di UA; X/SNS lain bisa menganggap sesi lama
+    // tidak cocok lalu logout. Desktop tetap pilihan eksplisit per situs.
+    private fun stableUserAgent(current: String?): String? {
+        val saved = prefStr("stable_user_agent", "")
+        if (saved.isNotBlank()) return saved
+        val ua = current?.replace("; wv", "")?.takeIf { it.isNotBlank() } ?: return null
+        prefs().edit().putString("stable_user_agent", ua).commit()
+        return ua
+    }
+
+    private fun profileNameForView(view: WebView): String =
+        if (multiProfileSupported()) {
+            runCatching { WebViewCompat.getProfile(view).name }
+                .getOrDefault(Profile.DEFAULT_PROFILE_NAME)
+        } else Profile.DEFAULT_PROFILE_NAME
+
     private fun cookieManagerFor(view: WebView): CookieManager =
         if (multiProfileSupported()) {
             runCatching { WebViewCompat.getProfile(view).cookieManager }
@@ -1156,8 +1186,16 @@ class MainActivity : Activity() {
         if (!force && now - lastCookieFlushMs < 3000) return
         lastCookieFlushMs = now
         runCatching {
-            CookieManager.getInstance().flush()
-            webCache.values.forEach { cookieManagerFor(it).flush() }
+            val managers = mutableSetOf(CookieManager.getInstance())
+            webCache.values.forEach { managers.add(cookieManagerFor(it)) }
+            popupWeb?.let { managers.add(cookieManagerFor(it)) }
+            if (multiProfileSupported()) {
+                ProfileStore.getInstance().allProfileNames.forEach { name ->
+                    ProfileStore.getInstance().getProfile(name)
+                        ?.let { managers.add(it.cookieManager) }
+                }
+            }
+            managers.forEach { it.flush() }
         }
     }
 
@@ -1205,9 +1243,12 @@ class MainActivity : Activity() {
             if (android.os.Build.VERSION.SDK_INT >= 26) {
                 safeBrowsingEnabled = prefBool("pref_safe", true)
             }
-            // Buang penanda "; wv": sebagian situs menolak WebView mentah.
-            val baseUa = defaultUserAgent ?: userAgentString?.replace("; wv", "")
-            if (baseUa != null) userAgentString = baseUa
+            // Buang penanda "; wv" + bekukan UA (lihat stableUserAgent).
+            val baseUa = defaultUserAgent ?: stableUserAgent(userAgentString)
+            if (baseUa != null) {
+                defaultUserAgent = baseUa
+                if (userAgentString != baseUa) userAgentString = baseUa
+            }
         }
     }
 
@@ -1248,16 +1289,50 @@ class MainActivity : Activity() {
         return false
     }
 
-    private fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
+    private fun isAuthOrApiHost(host: String, path: String): Boolean {
+        val labels = host.split('.')
+        val authLabels = setOf(
+            "accounts", "login", "auth", "oauth", "sso", "api", "graph",
+            "connect", "session", "token"
+        )
+        if (labels.any { it in authLabels }) return true
+        val p = path.lowercase()
+        return listOf(
+            "/login", "/oauth", "/auth", "/i/flow", "/account", "/session",
+            "/graphql", "/1.1/", "/2/", "/api/"
+        ).any { p.contains(it) }
+    }
+
+    private fun sameSessionSite(a: String, b: String): Boolean {
+        if (sameSite(a, b)) return true
+        // X pindah twitter.com -> x.com; cookie auth_token/ct0 dan API
+        // hidup di kedua domain + twimg. Anggap satu situs sesi.
+        val xDomains = setOf("x.com", "twitter.com", "twimg.com")
+        return registrableDomain(a) in xDomains && registrableDomain(b) in xDomains
+    }
+
+    private fun interceptRequest(
+        view: WebView, request: WebResourceRequest
+    ): WebResourceResponse? {
         if (request.isForMainFrame) return null
         if (isMediaRequest(request)) return null
         val host = request.url.host?.lowercase() ?: return null
-        val pageHost = pageHostCached
+        if (isAuthOrApiHost(host, request.url.path.orEmpty())) return null
+        // Host halaman dari request ini sendiri, bukan variabel global:
+        // WebView cache/popup bisa jalan bersamaan dan host global basi
+        // membuat API same-site (api.x.com) ikut terblokir.
+        val referer = request.requestHeaders.entries
+            .firstOrNull { it.key.equals("Referer", true) || it.key.equals("Origin", true) }
+            ?.value
+        val pageHost = referer?.let { hostOf(it).lowercase() }
+            ?.takeIf { it.contains('.') }
+            ?: view.url?.let { hostOf(it).lowercase() }
+            ?: pageHostCached
         // Jangan blokir satu domain yang sama (same-site): API SNS hidup di
         // subdomain lain (graph.facebook.com dari m.facebook.com,
         // api.instagram.com, dst). Dulu itu ikut terblokir AdBlock/Privacy
         // sehingga refresh sesi gagal dan akun ter-logout sendiri.
-        if (pageHost.isNotEmpty() && sameSite(host, pageHost)) return null
+        if (pageHost.isNotEmpty() && sameSessionSite(host, pageHost)) return null
         val adHit = adblockOn() && !prefBool("adblock_off_$pageHost", false) &&
             (RustCore.isAdHost(host) || domainHit(host, adDomains))
         val trackerHit = privacyOn() &&
@@ -1291,7 +1366,7 @@ class MainActivity : Activity() {
     private fun makeWebClient(popup: Boolean): WebViewClient = object : WebViewClient() {
         override fun shouldInterceptRequest(
             view: WebView, request: WebResourceRequest
-        ): WebResourceResponse? = interceptRequest(request)
+        ): WebResourceResponse? = interceptRequest(view, request)
 
         override fun shouldOverrideUrlLoading(
             view: WebView, request: WebResourceRequest
@@ -1309,7 +1384,9 @@ class MainActivity : Activity() {
             ) {
                 target = "https://" + target.removePrefix("http://")
             }
-            if (privacyOn() && prefBool("privacy_tracking", true)) {
+            if (privacyOn() && prefBool("privacy_tracking", true) &&
+                !isAuthOrApiHost(host, request.url.path.orEmpty())
+            ) {
                 target = RustCore.cleanUrl(target)
             }
             if (target != raw) {
@@ -1439,8 +1516,20 @@ class MainActivity : Activity() {
                 if (!isUserGesture && !isDialog &&
                     prefBool("compat_popunder", true)
                 ) return false
+                val parentProfile = profileNameForView(view)
+                val parentUa = view.settings.userAgentString
                 val child = WebView(this@MainActivity).apply {
+                    // Popup login/OAuth wajib profil akun yang sama.
+                    // Dulu popup selalu profil Default: cookie auth_token
+                    // X tersimpan di profil lain, jendela utama tetap logout.
+                    if (parentProfile != Profile.DEFAULT_PROFILE_NAME &&
+                        multiProfileSupported()
+                    ) {
+                        ProfileStore.getInstance().getOrCreateProfile(parentProfile)
+                        WebViewCompat.setProfile(this, parentProfile)
+                    }
                     configureWebSettings(this)
+                    if (!parentUa.isNullOrBlank()) settings.userAgentString = parentUa
                     applyCookiePolicy(this)
                     webChromeClient = makeChromeClient(popup = true)
                     webViewClient = makeWebClient(popup = true)
@@ -1661,6 +1750,7 @@ class MainActivity : Activity() {
     }
 
     private fun closePopup() {
+        flushCookies(force = true)
         val holder = popupHolder ?: return
         popupHolder = null
         rootFrame.removeView(holder)
@@ -3004,7 +3094,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.12") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.13") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -3260,7 +3350,7 @@ class MainActivity : Activity() {
                 p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
             }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.12").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.13").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -3293,7 +3383,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.12"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.13"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -3313,6 +3403,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.13 — Fix logout X + semua SNS: popup login/OAuth sekarang memakai profil akun yang sama (dulu cookie auth_token X nyangkut di profil Default), x.com/twitter.com/twimg dianggap satu situs sesi, host API/auth tidak diblokir AdBlock/Privacy, host halaman dibaca per-request bukan global, UA mobile dibekukan supaya update WebView tidak mengubah identitas sesi, toggle hapus-cookie-saat-keluar + blokir cookie pihak ketiga dimatikan sekali, flush cookie semua profil termasuk popup. Login sekali lagi sesudah update, sesudah itu harus persisten.\n\n" +
             "mora.12 — Icon launcher diperkecil masuk safe-zone adaptive icon (inset 15%), pesut tengkorak koboy tidak lagi kepotong mask bulat/squircle, background tactical camo tetap.\n\n" +
             "mora.11 — Icon baru: background tactical camo ala Discord, pesut tengkorak koboy diberi outline gelap + shadow supaya lebih tegas dan terbaca di launcher.\n\n" +
             "mora.10 — Panel akun tidak lagi stuck di belakang drawer: drawer ditutup sebelum panel akun dibuka dan overlay selalu di atas drawer. Buka drawer tanpa bangun ulang isi (animasi murni), animasi lama dibatalkan supaya tidak nyangkut, refresh rate 120 Hz diterapkan ulang tiap kembali ke app, cookie login di-flush juga saat sistem mau membunuh proses. Login tetap tersimpan sesudah keluar/update APK (selama tidak uninstall/hapus data).\n\n" +
@@ -3452,6 +3543,8 @@ class MainActivity : Activity() {
         pendingPermission?.deny(); pendingPermission = null
         // Flush semua profil akun sebelum WebView dihancurkan.
         flushCookies(force = true)
+        val clearManagers = mutableSetOf(CookieManager.getInstance())
+        webCache.values.forEach { clearManagers.add(cookieManagerFor(it)) }
         webCache.values.toList().forEach { view ->
             view.stopLoading()
             (view.parent as? ViewGroup)?.removeView(view)
@@ -3463,8 +3556,7 @@ class MainActivity : Activity() {
         if (isFinishing && prefBool("privacy_clear_exit", false)) {
             runCatching {
                 // Semua profil akun, bukan cuma profil utama.
-                val managers = mutableSetOf(CookieManager.getInstance())
-                webCache.values.forEach { managers.add(cookieManagerFor(it)) }
+                val managers = clearManagers
                 if (multiProfileSupported()) {
                     ProfileStore.getInstance().allProfileNames.forEach { name ->
                         ProfileStore.getInstance().getProfile(name)
