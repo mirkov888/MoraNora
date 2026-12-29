@@ -60,3 +60,12 @@ Belum dipush ke GitHub; repo dibuat pemilik nanti.
 
 AGPL-3.0, sama seperti upstream. Kredit di NOTICE-MORA.md.
 Kode ditulis ulang, bukan salinan source upstream.
+
+- mora.6: mode 120 Hz (minta refresh rate tertinggi layar, target 120 Hz)
+  + frame meter fps/p50 (toggle Preferences, default mati, bukti bukan
+  klaim), scroll WebView tanpa overscroll/scrollbar, drawer animasi
+  decelerate. VPN WireGuard built-in (library tunnel resmi GoBackend):
+  import config .conf / paste, connect/disconnect, status di menu titik
+  tiga + Settings, cek IP publik. Server VPN tidak dibundel (butuh
+  config provider/server sendiri, mis. Proton VPN free); private key
+  hanya tersimpan lokal. APK membesar karena native WireGuard.

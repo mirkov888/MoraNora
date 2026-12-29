@@ -36,6 +36,9 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
+import android.net.VpnService
+import android.view.Choreographer
+import android.view.Display
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
@@ -62,6 +65,9 @@ import android.widget.Toast
 import java.io.ByteArrayInputStream
 import org.json.JSONArray
 import org.json.JSONObject
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
 
 /**
  * Mora Nora: shell WebView SNS tanpa iklan, tema AMOLED hitam-putih.
@@ -92,6 +98,17 @@ class MainActivity : Activity() {
     private var toolsTab = "download"
     private var pendingExportText = ""
     private var usageWarned = false
+    private lateinit var frameMeter: TextView
+    private var frameCallback: Choreographer.FrameCallback? = null
+    private var vpnBackend: GoBackend? = null
+    @Volatile private var vpnState = "Off"
+    private val vpnTunnel = object : Tunnel {
+        override fun getName(): String = "MoraNora"
+        override fun onStateChange(newState: Tunnel.State) {
+            vpnState = if (newState == Tunnel.State.UP) "On" else "Off"
+            runOnUiThread { if (overlayRoot.visibility == View.VISIBLE) showVpn() }
+        }
+    }
     private lateinit var rootFrame: FrameLayout
     @Volatile private var pageHostCached = ""
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -120,6 +137,8 @@ class MainActivity : Activity() {
         private const val REQ_FILE_CHOOSER = 44
         private const val REQ_WEB_PERMISSION = 45
         private const val REQ_GEO_PERMISSION = 46
+        private const val REQ_VPN_IMPORT = 47
+        private const val REQ_VPN_PREPARE = 48
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -212,6 +231,7 @@ class MainActivity : Activity() {
                 )
             }
         }
+        applyRefreshRate()
         loadCustomWebs()
         loadDomainLists()
         anonymous = prefBool("pref_anon", false)
@@ -369,6 +389,17 @@ class MainActivity : Activity() {
         applyDesktop()
         content.addView(web)
         frame.addView(content)
+        frameMeter = TextView(this).apply {
+            text = "120Hz …"
+            textSize = 11f; setTextColor(Color.WHITE)
+            background = pill(Color.argb(190, 18, 18, 18), Color.rgb(70, 70, 70))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(64); marginEnd = dp(10)
+            }
+        }
+        frame.addView(frameMeter)
 
         // ---------- Drawer pilih web ----------
         drawerScrim = View(this).apply {
@@ -468,6 +499,7 @@ class MainActivity : Activity() {
 
         setContentView(frame)
         refreshAnon()
+        updateFrameMeter()
         val shortcutUrl = intent?.getStringExtra("open_url")
         val viewUrl = intent?.takeIf { it.action == Intent.ACTION_VIEW }
             ?.dataString?.takeIf { it.startsWith("http") }
@@ -495,7 +527,7 @@ class MainActivity : Activity() {
         drawerScrim.animate().alpha(1f).setDuration(180).start()
         drawerPanel.visibility = View.VISIBLE
         drawerPanel.translationX = -drawerPanel.layoutParams.width.toFloat()
-        drawerPanel.animate().translationX(0f).setDuration(220).start()
+        drawerPanel.animate().translationX(0f).setDuration(220).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
     }
 
     private fun closeDrawer() {
@@ -764,6 +796,10 @@ class MainActivity : Activity() {
     private fun configureWebSettings(view: WebView) {
         view.setBackgroundColor(Color.BLACK)
         view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        view.overScrollMode = View.OVER_SCROLL_NEVER
+        view.isVerticalScrollBarEnabled = false
+        view.isHorizontalScrollBarEnabled = false
+        view.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
         view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
         view.settings.apply {
             // setOffscreenPreRaster milik WebSettings, bukan WebView.
@@ -1621,6 +1657,7 @@ class MainActivity : Activity() {
         add(menuRow("⇱", "Add to Home screen") { hideOverlay(); addHomeShortcut() })
         list.addView(divider())
         add(menuRow("▣", "Extensions") { showExtensions() })
+        add(menuRow("⛉", "VPN", vpnStatusLabel()) { showVpn() })
         add(menuRow("⚒", "Tools") { showTools("download") })
         add(menuRow("⚙", "Settings") { showSettings() })
         showOverlay(panel, rightTop = true)
@@ -1753,6 +1790,222 @@ class MainActivity : Activity() {
             textSize = 13f; setTextColor(Color.rgb(155, 155, 155)); setPadding(dp(6), dp(12), dp(6), 0)
         })
         showOverlay(shell)
+    }
+
+
+    // ---------- 120 Hz + frame meter ----------
+    private fun applyRefreshRate() {
+        runCatching {
+            val attrs = window.attributes
+            if (prefBool("pref_120hz", true)) {
+                @Suppress("DEPRECATION")
+                val disp: Display? = if (android.os.Build.VERSION.SDK_INT >= 30) display
+                    else windowManager.defaultDisplay
+                val modes = disp?.supportedModes.orEmpty()
+                val currentMode = disp?.mode
+                val best = modes.filter {
+                    currentMode == null ||
+                        (it.physicalWidth == currentMode.physicalWidth &&
+                            it.physicalHeight == currentMode.physicalHeight)
+                }.maxByOrNull { it.refreshRate } ?: modes.maxByOrNull { it.refreshRate }
+                if (best != null) {
+                    attrs.preferredDisplayModeId = best.modeId
+                    attrs.preferredRefreshRate = best.refreshRate
+                } else attrs.preferredRefreshRate = 120f
+            } else {
+                attrs.preferredDisplayModeId = 0
+                attrs.preferredRefreshRate = 0f
+            }
+            window.attributes = attrs
+        }
+    }
+
+    private fun displayRefreshHz(): Float = runCatching {
+        @Suppress("DEPRECATION")
+        val d: Display? = if (android.os.Build.VERSION.SDK_INT >= 30) display
+            else windowManager.defaultDisplay
+        d?.refreshRate ?: 60f
+    }.getOrDefault(60f)
+
+    private fun updateFrameMeter() {
+        if (!::frameMeter.isInitialized) return
+        if (prefBool("pref_frame_meter", false)) {
+            frameMeter.visibility = View.VISIBLE
+            if (frameCallback == null) startFrameMeter()
+        } else {
+            frameMeter.visibility = View.GONE
+            stopFrameMeter()
+        }
+    }
+
+    private fun startFrameMeter() {
+        val deltas = ArrayDeque<Long>()
+        var last = 0L
+        var shownAt = 0L
+        val cb = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (last != 0L) {
+                    deltas.addLast(frameTimeNanos - last)
+                    while (deltas.size > 90) deltas.removeFirst()
+                }
+                last = frameTimeNanos
+                if (frameTimeNanos - shownAt > 500_000_000L && deltas.isNotEmpty()) {
+                    shownAt = frameTimeNanos
+                    val sorted = deltas.sorted()
+                    val p50 = sorted[sorted.size / 2] / 1_000_000.0
+                    val avgMs = deltas.average() / 1_000_000.0
+                    val fps = if (avgMs > 0) 1000.0 / avgMs else 0.0
+                    frameMeter.text = String.format(
+                        java.util.Locale.US, "%.0fHz  %.0ffps  p50 %.1fms",
+                        displayRefreshHz(), fps, p50
+                    )
+                }
+                if (frameCallback === this) Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+        frameCallback = cb
+        Choreographer.getInstance().postFrameCallback(cb)
+    }
+
+    private fun stopFrameMeter() {
+        frameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        frameCallback = null
+    }
+
+    // ---------- VPN WireGuard built-in ----------
+    // Mesin VPN asli (WireGuard GoBackend + VpnService Android), bukan UI
+    // palsu. Server TIDAK dibundel: VPN butuh server, jadi user import
+    // config .conf dari provider/server sendiri (mis. Proton VPN free,
+    // server pribadi, config WARP). Private key hanya tersimpan lokal
+    // di filesDir aplikasi, tidak dikirim ke mana pun oleh MoraNora.
+    private fun vpnConfigFile() = java.io.File(filesDir, "mora_vpn.conf")
+    private fun vpnConfigText(): String =
+        runCatching { vpnConfigFile().takeIf { it.exists() }?.readText().orEmpty() }
+            .getOrDefault("")
+    private fun vpnEndpoint(): String =
+        Regex("""(?im)^\s*Endpoint\s*=\s*(.+)$""").find(vpnConfigText())
+            ?.groupValues?.get(1)?.trim().orEmpty()
+    private fun vpnStatusLabel(): String = when {
+        vpnState == "On" -> "On"
+        vpnConfigText().isBlank() -> "No config"
+        else -> "Off"
+    }
+
+    private fun showVpn() {
+        val (shell, body) = panelShell("VPN") { showSettings() }
+        val hasConfig = vpnConfigText().isNotBlank()
+        body.addView(panelTitle(
+            if (vpnState == "On") "VPN terhubung" else "VPN mati"
+        ))
+        body.addView(panelDesc(
+            "WireGuard built-in. Status: " + vpnStatusLabel() +
+                if (hasConfig) "\nServer: " + vpnEndpoint().ifBlank { "(dari config)" }
+                else "\nBelum ada config."
+        ))
+        if (vpnState == "On") {
+            body.addView(actionButton("Putuskan VPN", primary = true) { disconnectVpn() })
+        } else if (hasConfig) {
+            body.addView(actionButton("Hubungkan VPN", primary = true) { prepareVpn() })
+        }
+        body.addView(actionButton("Import config .conf", primary = !hasConfig) {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(intent, REQ_VPN_IMPORT)
+        })
+        body.addView(actionButton("Paste config WireGuard") {
+            inputDialog(
+                "Paste config WireGuard",
+                "[Interface] PrivateKey=... [Peer] PublicKey=... Endpoint=...",
+                "", multiline = true
+            ) { saveVpnConfig(it) }
+        })
+        if (hasConfig) {
+            body.addView(actionButton("Cek IP publik") {
+                hideOverlay(); web.loadUrl("https://api.ipify.org")
+            })
+            body.addView(actionButton("Hapus config VPN") {
+                AlertDialog.Builder(this).setTitle("Hapus config VPN?")
+                    .setMessage("Private key di config ikut terhapus dari HP ini.")
+                    .setNegativeButton("Batal", null)
+                    .setPositiveButton("Hapus") { _, _ ->
+                        disconnectVpn()
+                        runCatching { vpnConfigFile().delete() }
+                        toast("Config VPN dihapus"); showVpn()
+                    }.show()
+            })
+        }
+        body.addView(panelDesc(
+            "Bisa, VPN-nya built-in, tapi server tidak bisa ikut dibundel " +
+                "(server bersama = tidak aman dan cepat mati). Ambil config " +
+                "WireGuard gratis dari provider yang kamu percaya, mis. Proton " +
+                "VPN free (menu Downloads > WireGuard), atau server sendiri, " +
+                "lalu import di sini. Android akan minta izin VPN sekali. " +
+                "Selama VPN nyala, semua trafik HP lewat server itu, bukan " +
+                "cuma MoraNora. Matikan VPN lain dulu sebelum menghubungkan."
+        ))
+        showOverlay(shell)
+    }
+
+    private fun saveVpnConfig(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) { toast("Config kosong"); return }
+        val parsed = runCatching {
+            Config.parse(ByteArrayInputStream(clean.toByteArray(Charsets.UTF_8)))
+        }
+        parsed.onSuccess {
+            runCatching { vpnConfigFile().writeText(clean) }
+                .onSuccess { toast("Config VPN tersimpan"); showVpn() }
+                .onFailure { toast("Gagal simpan config") }
+        }.onFailure {
+            toast("Config WireGuard tidak valid: " + (it.message ?: "format salah"))
+        }
+    }
+
+    private fun prepareVpn() {
+        if (vpnConfigText().isBlank()) { toast("Import config dulu"); showVpn(); return }
+        val intent = VpnService.prepare(this)
+        if (intent != null) startActivityForResult(intent, REQ_VPN_PREPARE)
+        else connectVpn()
+    }
+
+    private fun connectVpn() {
+        val text = vpnConfigText()
+        if (text.isBlank()) { toast("Import config dulu"); return }
+        toast("Menghubungkan VPN...")
+        Thread {
+            val result = runCatching {
+                val config = Config.parse(
+                    ByteArrayInputStream(text.toByteArray(Charsets.UTF_8))
+                )
+                val backend = vpnBackend ?: GoBackend(applicationContext).also {
+                    vpnBackend = it
+                }
+                backend.setState(vpnTunnel, Tunnel.State.UP, config)
+            }
+            runOnUiThread {
+                result.onSuccess {
+                    vpnState = "On"; toast("VPN terhubung")
+                }.onFailure {
+                    vpnState = "Off"
+                    toast("VPN gagal: " + (it.message ?: "cek config/server"))
+                }
+                if (overlayRoot.visibility == View.VISIBLE) showVpn()
+            }
+        }.start()
+    }
+
+    private fun disconnectVpn() {
+        Thread {
+            runCatching {
+                vpnBackend?.setState(vpnTunnel, Tunnel.State.DOWN, null)
+            }
+            runOnUiThread {
+                vpnState = "Off"
+                if (overlayRoot.visibility == View.VISIBLE) showVpn()
+            }
+        }.start()
     }
 
     // ---------- Tools: Download / Site Data ----------
@@ -1963,6 +2216,7 @@ class MainActivity : Activity() {
             if (adblockOn()) "On" else "Off") { showExtensions() })
         body.addView(settingRow("◉", "Privacy", "EasyPrivacy, tracking, cookie, HTTPS upgrade.",
             if (privacyOn()) "On" else "Off") { showExtensions() })
+        body.addView(settingRow("⛉", "VPN", "WireGuard built-in, import config sendiri.", vpnStatusLabel()) { showVpn() })
         body.addView(sectionLabel("Accounts & Data"))
         body.addView(settingRow("◎", "Profiles & Sessions", "Multiple accounts with separate cookies and browsing state.") { showProfiles() })
         body.addView(settingRow("⚑", "Bookmarks", "Manage pinned websites.") { showBookmarks() })
@@ -1970,13 +2224,19 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.5") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.6") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
 
     private fun showPreferences() {
         val (shell, body) = panelShell("Preferences") { showSettings() }
+        body.addView(sectionLabel("Kelancaran 120 Hz"))
+        body.addView(toggleRow("Mode 120 Hz", "Minta refresh rate tertinggi layar (target 120 Hz)", "pref_120hz", true,
+            { showPreferences() }) { applyRefreshRate() })
+        body.addView(toggleRow("Frame meter", "Pill fps + p50 frame time buat bukti kelancaran", "pref_frame_meter", false,
+            { showPreferences() }) { updateFrameMeter() })
+        body.addView(panelDesc("120 fps tidak diklaim tanpa bukti: nyalakan frame meter, scroll, lihat fps/p50 di HP. WebView tetap mengikuti kemampuan situs dan GPU."))
         body.addView(toggleRow("Mode anonim", "Sembunyikan prompt login / buka aplikasi", "pref_anon", false,
             { showPreferences() }) { on -> anonymous = on; refreshAnon(); injectCss() })
         body.addView(toggleRow("JavaScript", "Matikan hanya bila situs bermasalah", "pref_js", true,
@@ -2234,7 +2494,7 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.5"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.6"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
@@ -2254,6 +2514,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.6 — Mode 120 Hz (refresh rate tertinggi) + frame meter fps/p50, VPN WireGuard built-in (import config .conf/paste, connect/disconnect, status), scroll WebView tanpa overscroll/scrollbar. Server VPN tidak dibundel: pakai config provider/server sendiri.\n\n" +
             "mora.5 — Kompatibilitas website seluas mungkin: popup OAuth, upload file, " +
             "fullscreen video, kamera/mikrofon/lokasi, dialog JS, skema aplikasi lain, " +
             "mixed content, unduhan blob/data, halaman error + retry, state tersimpan, " +
@@ -2284,6 +2545,10 @@ class MainActivity : Activity() {
             )
             return
         }
+        if (requestCode == REQ_VPN_PREPARE) {
+            if (resultCode == RESULT_OK) connectVpn() else toast("Izin VPN ditolak")
+            return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
@@ -2291,6 +2556,10 @@ class MainActivity : Activity() {
                 contentResolver.openOutputStream(uri)?.use { it.write(pendingExportText.toByteArray()) }
                 toast("File disimpan")
             }.onFailure { toast("Gagal simpan file") }
+            REQ_VPN_IMPORT -> runCatching {
+                val text = contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
+                saveVpnConfig(text)
+            }.onFailure { toast("Gagal baca config VPN") }
             REQ_IMPORT_BACKUP -> runCatching {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
                 importBackup(text)
@@ -2348,9 +2617,11 @@ class MainActivity : Activity() {
         if (::web.isInitialized) web.onResume()
         usageHandler.removeCallbacks(usageRunnable)
         usageHandler.postDelayed(usageRunnable, 30000)
+        if (::frameMeter.isInitialized) updateFrameMeter()
     }
 
     override fun onPause() {
+        stopFrameMeter()
         usageHandler.removeCallbacks(usageRunnable)
         if (::web.isInitialized) web.onPause()
         CookieManager.getInstance().flush()
