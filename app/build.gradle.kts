@@ -11,8 +11,8 @@ android {
         applicationId = "com.mora.nora"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.0-mora.6"
+        versionCode = 7
+        versionName = "0.1.0-mora.7"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildTypes {
@@ -55,6 +55,8 @@ android {
 }
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    // ProxyController: extension proxy browser-only untuk WebView.
+    implementation("androidx.webkit:webkit:1.14.0")
     // Mesin VPN WireGuard resmi (GoBackend + VpnService).
     implementation("com.wireguard.android:tunnel:1.0.20230706")
 }

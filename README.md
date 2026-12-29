@@ -69,3 +69,10 @@ Kode ditulis ulang, bukan salinan source upstream.
   tiga + Settings, cek IP publik. Server VPN tidak dibundel (butuh
   config provider/server sendiri, mis. Proton VPN free); private key
   hanya tersimpan lokal. APK membesar karena native WireGuard.
+
+- mora.7: Proxy Extension bawaan (WebView tidak bisa memasang extension
+  Chrome .crx): ProxyController AndroidX, browser-only tanpa izin VPN,
+  cari + tes proxy HTTP gratis elite/SSL dari ProxyScrape (fallback 3
+  server tercepat yang lolos tes HTTPS), proxy manual HTTP/SOCKS5,
+  cek IP, matikan/hapus. Proxy publik tidak aman untuk login/bayar;
+  untuk akun pakai WireGuard tepercaya. Proxy tidak ikut backup.

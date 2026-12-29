@@ -68,6 +68,9 @@ import org.json.JSONObject
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 
 /**
  * Mora Nora: shell WebView SNS tanpa iklan, tema AMOLED hitam-putih.
@@ -101,6 +104,7 @@ class MainActivity : Activity() {
     private lateinit var frameMeter: TextView
     private var frameCallback: Choreographer.FrameCallback? = null
     private var vpnBackend: GoBackend? = null
+    @Volatile private var proxyBusy = false
     @Volatile private var vpnState = "Off"
     private val vpnTunnel = object : Tunnel {
         override fun getName(): String = "MoraNora"
@@ -232,6 +236,7 @@ class MainActivity : Activity() {
             }
         }
         applyRefreshRate()
+        applyProxyExtension(reload = false)
         loadCustomWebs()
         loadDomainLists()
         anonymous = prefBool("pref_anon", false)
@@ -1657,6 +1662,7 @@ class MainActivity : Activity() {
         add(menuRow("⇱", "Add to Home screen") { hideOverlay(); addHomeShortcut() })
         list.addView(divider())
         add(menuRow("▣", "Extensions") { showExtensions() })
+        add(menuRow("⇄", "Proxy Extension", proxyStatusLabel()) { showProxyExtension() })
         add(menuRow("⛉", "VPN", vpnStatusLabel()) { showVpn() })
         add(menuRow("⚒", "Tools") { showTools("download") })
         add(menuRow("⚙", "Settings") { showSettings() })
@@ -1752,6 +1758,8 @@ class MainActivity : Activity() {
     // ---------- Extensions AdBlock + Privacy ----------
     private fun showExtensions() {
         val (shell, body) = panelShell("Extensions") { showSettings() }
+        body.addView(sectionLabel("Proxy"))
+        body.addView(settingRow("⇄", "Proxy Extension", "Proxy gratis browser-only, tanpa izin VPN.", proxyStatusLabel()) { showProxyExtension() })
         body.addView(sectionLabel("AdBlock"))
         body.addView(toggleRow("AdBlock", "Blokir domain iklan EasyList + host bawaan Rust",
             "ext_adblock", true, { showExtensions() }))
@@ -1870,6 +1878,286 @@ class MainActivity : Activity() {
     private fun stopFrameMeter() {
         frameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
         frameCallback = null
+    }
+
+    // ---------- Proxy Extension (browser-only) ----------
+    // WebView Android tidak bisa memasang extension Chrome (.crx), jadi
+    // fungsi extension proxy dibuat bawaan: ProxyController AndroidX
+    // mengarahkan semua WebView MoraNora saja, tanpa VpnService/izin VPN
+    // dan tanpa mengubah aplikasi lain. Proxy publik gratis TIDAK aman
+    // untuk login: operator tidak dikenal, bisa melihat tujuan situs dan
+    // isi HTTP. Karena itu hanya dipakai sesudah konfirmasi user, dites
+    // konektivitasnya, dan tidak pernah diklaim aman/privat.
+    private fun proxySupported(): Boolean =
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) }
+            .getOrDefault(false)
+
+    private fun proxyRules(): List<String> =
+        prefStr("proxy_rules", "").lines().map { it.trim() }
+            .filter { normalizeProxyRule(it) != null }
+            .mapNotNull { normalizeProxyRule(it) }
+            .distinct().take(3)
+
+    private fun proxyEnabled(): Boolean = prefBool("proxy_enabled", false) && proxyRules().isNotEmpty()
+
+    private fun proxyStatusLabel(): String = when {
+        !proxySupported() -> "No support"
+        proxyBusy -> "Testing"
+        proxyEnabled() -> "On"
+        proxyRules().isNotEmpty() -> "Off"
+        else -> "Free"
+    }
+
+    private fun normalizeProxyRule(raw: String): String? {
+        var value = raw.trim().lowercase()
+        if (value.isBlank() || value.contains('@') || value.contains(' ')) return null
+        if (!value.contains("://")) value = "http://$value"
+        val scheme = value.substringBefore("://")
+        if (scheme !in setOf("http", "socks5")) return null
+        val authority = value.substringAfter("://").substringBefore('/')
+        val host = authority.substringBeforeLast(':', "")
+        val port = authority.substringAfterLast(':', "").toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+        val hostOk = host == "localhost" ||
+            host.matches(Regex("""[a-z0-9.-]+""")) && host.contains('.') &&
+            !host.startsWith(".") && !host.endsWith(".") && !host.contains("..")
+        return if (hostOk) "$scheme://$host:$port" else null
+    }
+
+    private fun applyProxyExtension(reload: Boolean) {
+        if (!proxySupported()) {
+            if (prefBool("proxy_enabled", false)) {
+                setPrefBool("proxy_enabled", false)
+                toast("WebView HP ini tidak mendukung proxy override")
+            }
+            return
+        }
+        val executor = java.util.concurrent.Executor { command -> runOnUiThread(command) }
+        runCatching {
+            if (proxyEnabled()) {
+                val builder = ProxyConfig.Builder()
+                // Tanpa addDirect: proxy mati = gagal, bukan bocor langsung.
+                proxyRules().forEach { builder.addProxyRule(it) }
+                ProxyController.getInstance().setProxyOverride(builder.build(), executor) {
+                    if (reload && ::web.isInitialized) web.reload()
+                }
+            } else {
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    if (reload && ::web.isInitialized) web.reload()
+                }
+            }
+        }.onFailure { toast("Proxy gagal diterapkan: " + (it.message ?: "WebView")) }
+    }
+
+    private fun showProxyExtension() {
+        val (shell, body) = panelShell("Proxy Extension") { showExtensions() }
+        val rules = proxyRules()
+        body.addView(panelTitle(
+            when {
+                !proxySupported() -> "Proxy tidak didukung"
+                proxyBusy -> "Mencari proxy yang hidup..."
+                proxyEnabled() -> "Proxy nyala"
+                else -> "Proxy mati"
+            }
+        ))
+        body.addView(panelDesc(
+            "Extension proxy bawaan MoraNora, gratis dan browser-only: " +
+                "hanya trafik MoraNora yang lewat proxy, aplikasi lain tidak, " +
+                "dan Android tidak meminta izin VPN.\n" +
+                "Status: " + proxyStatusLabel() +
+                if (rules.isNotEmpty()) "\nServer: " + rules.joinToString("\n") +
+                    "\nSumber: " + prefStr("proxy_source", "-") +
+                    if (prefStr("proxy_latency", "").isNotBlank())
+                        " • tes " + prefStr("proxy_latency", "") else ""
+                else "\nBelum ada server tersimpan."
+        ))
+        if (!proxySupported()) {
+            body.addView(panelDesc("Versi WebView di HP ini tidak menyediakan PROXY_OVERRIDE. VPN WireGuard tetap bisa dipakai."))
+        } else {
+            if (proxyEnabled()) {
+                body.addView(actionButton("Matikan proxy", primary = true) {
+                    setPrefBool("proxy_enabled", false)
+                    applyProxyExtension(reload = true)
+                    toast("Proxy mati, koneksi langsung")
+                    showProxyExtension()
+                })
+                body.addView(actionButton("Cek IP publik lewat proxy") {
+                    hideOverlay(); web.loadUrl("https://api.ipify.org")
+                })
+            } else if (rules.isNotEmpty()) {
+                body.addView(actionButton("Nyalakan proxy tersimpan", primary = true) {
+                    confirmFreeProxy { enableProxy(rules, prefStr("proxy_source", "tersimpan")) }
+                })
+            }
+            body.addView(actionButton(
+                if (proxyBusy) "Sedang mencari dan mengetes..." else "Cari & tes proxy gratis",
+                primary = !proxyEnabled()
+            ) {
+                if (!proxyBusy) confirmFreeProxy { findFreeProxies() }
+            })
+            body.addView(actionButton("Pakai proxy sendiri") {
+                inputDialog(
+                    "Proxy sendiri",
+                    "http://host:port atau socks5://host:port",
+                    rules.firstOrNull().orEmpty()
+                ) { raw -> testAndSaveManualProxy(raw) }
+            })
+            if (rules.isNotEmpty()) {
+                body.addView(actionButton("Hapus proxy tersimpan") {
+                    setPrefBool("proxy_enabled", false)
+                    setPrefStr("proxy_rules", "")
+                    setPrefStr("proxy_source", "")
+                    setPrefStr("proxy_latency", "")
+                    applyProxyExtension(reload = true)
+                    toast("Proxy tersimpan dihapus")
+                    showProxyExtension()
+                })
+            }
+        }
+        body.addView(panelDesc(
+            "Peringatan proxy gratis publik: server dioperasikan orang tak " +
+                "dikenal. Ia bisa melihat situs tujuan dan seluruh isi HTTP, " +
+                "serta mencatat trafik. HTTPS mengenkripsi isi, tetapi nama " +
+                "situs tetap terlihat. Jangan login, bayar, atau unduh file " +
+                "penting lewat proxy publik. Tes MoraNora hanya membuktikan " +
+                "proxy hidup dan bisa HTTPS, bukan membuktikan aman. Untuk " +
+                "akun SNS, pakai VPN WireGuard dari provider tepercaya. " +
+                "Proxy tanpa username/password saja yang didukung."
+        ))
+        showOverlay(shell)
+    }
+
+    private fun confirmFreeProxy(action: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle("Proxy publik tidak aman untuk login")
+            .setMessage(
+                "Semua trafik MoraNora akan lewat server orang tak dikenal. " +
+                    "Jangan login/bayar/unduh penting saat proxy ini nyala. " +
+                    "Lanjutkan hanya untuk browsing biasa?"
+            )
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Lanjutkan") { _, _ -> action() }
+            .show()
+    }
+
+    private fun enableProxy(rules: List<String>, source: String, latency: String = "") {
+        val clean = rules.mapNotNull { normalizeProxyRule(it) }.distinct().take(3)
+        if (clean.isEmpty()) { toast("Proxy tidak valid"); return }
+        setPrefStr("proxy_rules", clean.joinToString("\n"))
+        setPrefStr("proxy_source", source)
+        if (latency.isNotBlank()) setPrefStr("proxy_latency", latency)
+        setPrefBool("proxy_enabled", true)
+        applyProxyExtension(reload = true)
+        toast("Proxy nyala: " + clean.first())
+        showProxyExtension()
+    }
+
+    private fun testProxyRule(rule: String): Pair<Long, String>? {
+        val clean = normalizeProxyRule(rule) ?: return null
+        val scheme = clean.substringBefore("://")
+        val authority = clean.substringAfter("://")
+        val host = authority.substringBeforeLast(':')
+        val port = authority.substringAfterLast(':').toInt()
+        val started = System.currentTimeMillis()
+        return runCatching {
+            val type = if (scheme == "socks5") java.net.Proxy.Type.SOCKS
+                else java.net.Proxy.Type.HTTP
+            val proxy = java.net.Proxy(type, java.net.InetSocketAddress(host, port))
+            val conn = (java.net.URL("https://api.ipify.org")
+                .openConnection(proxy) as java.net.HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 5000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "MoraNora/0.1 proxy-test")
+            }
+            val ip = conn.inputStream.bufferedReader().use { it.readText().trim() }
+            conn.disconnect()
+            if (!ip.matches(Regex("""[0-9a-fA-F:.]{3,45}"""))) error("IP tidak valid")
+            Pair(System.currentTimeMillis() - started, ip)
+        }.getOrNull()
+    }
+
+    private fun findFreeProxies() {
+        if (proxyBusy) return
+        proxyBusy = true
+        showProxyExtension()
+        toast("Mencari proxy gratis, mengetes yang hidup...")
+        Thread {
+            val result = runCatching {
+                val listUrl = "https://api.proxyscrape.com/v2/?request=displayproxies" +
+                    "&protocol=http&timeout=5000&country=all&ssl=yes" +
+                    "&anonymity=elite&limit=80"
+                val conn = (java.net.URL(listUrl).openConnection()
+                    as java.net.HttpURLConnection).apply {
+                    connectTimeout = 12000
+                    readTimeout = 15000
+                    setRequestProperty("User-Agent", "MoraNora/0.1")
+                }
+                val candidates = conn.inputStream.bufferedReader().useLines { lines ->
+                    lines.map { it.trim() }
+                        .mapNotNull { normalizeProxyRule(it) }
+                        .distinct().take(36).toList()
+                }
+                conn.disconnect()
+                if (candidates.isEmpty()) error("daftar proxy kosong")
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(12)
+                try {
+                    val futures = candidates.map { rule ->
+                        pool.submit(java.util.concurrent.Callable {
+                            testProxyRule(rule)?.let { Pair(rule, it) }
+                        })
+                    }
+                    futures.mapNotNull {
+                        runCatching { it.get(8, java.util.concurrent.TimeUnit.SECONDS) }
+                            .getOrNull()
+                    }.sortedBy { it.second.first }.take(3)
+                } finally {
+                    pool.shutdownNow()
+                }
+            }
+            runOnUiThread {
+                proxyBusy = false
+                result.onSuccess { found ->
+                    if (found.isEmpty()) {
+                        toast("Tidak ada proxy gratis yang hidup, coba lagi")
+                        showProxyExtension()
+                    } else {
+                        enableProxy(
+                            found.map { it.first },
+                            "ProxyScrape free elite/SSL",
+                            found.first().second.first.toString() + " ms"
+                        )
+                    }
+                }.onFailure {
+                    toast("Gagal cari proxy: " + (it.message ?: "jaringan"))
+                    showProxyExtension()
+                }
+            }
+        }.start()
+    }
+
+    private fun testAndSaveManualProxy(raw: String) {
+        val rule = normalizeProxyRule(raw)
+        if (rule == null) {
+            toast("Format proxy salah: http://host:port atau socks5://host:port")
+            return
+        }
+        if (proxyBusy) return
+        proxyBusy = true
+        showProxyExtension()
+        toast("Mengetes proxy...")
+        Thread {
+            val tested = testProxyRule(rule)
+            runOnUiThread {
+                proxyBusy = false
+                if (tested == null) {
+                    toast("Proxy tidak bisa HTTPS / tidak hidup")
+                    showProxyExtension()
+                } else {
+                    enableProxy(listOf(rule), "proxy sendiri", tested.first.toString() + " ms")
+                }
+            }
+        }.start()
     }
 
     // ---------- VPN WireGuard built-in ----------
@@ -2216,6 +2504,7 @@ class MainActivity : Activity() {
             if (adblockOn()) "On" else "Off") { showExtensions() })
         body.addView(settingRow("◉", "Privacy", "EasyPrivacy, tracking, cookie, HTTPS upgrade.",
             if (privacyOn()) "On" else "Off") { showExtensions() })
+        body.addView(settingRow("⇄", "Proxy Extension", "Cari dan tes proxy gratis, hanya MoraNora.", proxyStatusLabel()) { showProxyExtension() })
         body.addView(settingRow("⛉", "VPN", "WireGuard built-in, import config sendiri.", vpnStatusLabel()) { showVpn() })
         body.addView(sectionLabel("Accounts & Data"))
         body.addView(settingRow("◎", "Profiles & Sessions", "Multiple accounts with separate cookies and browsing state.") { showProfiles() })
@@ -2224,7 +2513,7 @@ class MainActivity : Activity() {
         body.addView(settingRow("↻", "Sync", "Bookmarks and settings sync across devices.", "LOCAL") { showSync() })
         body.addView(settingRow("⤓", "Backup", "Export or restore settings, bookmarks and user styles.") { showSync() })
         body.addView(sectionLabel("About"))
-        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.6") { showAbout() })
+        body.addView(settingRow("ⓘ", "About", "Version info, source code, and support links.", "v0.1.0-mora.7") { showAbout() })
         body.addView(settingRow("☷", "Changelog", "Recent releases and fixes from GitHub.") { showChangelog() })
         showOverlay(shell)
     }
@@ -2460,9 +2749,11 @@ class MainActivity : Activity() {
         val root = JSONObject()
         val p = JSONObject()
         prefs().all.forEach { (k, v) ->
-            p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
+            if (!k.startsWith("proxy_")) {
+                p.put(k, JSONObject().put("t", v?.javaClass?.simpleName ?: "String").put("v", v?.toString() ?: ""))
+            }
         }
-        root.put("app", "MoraNora").put("version", "0.1.0-mora.5").put("prefs", p)
+        root.put("app", "MoraNora").put("version", "0.1.0-mora.7").put("prefs", p)
         pendingExportText = root.toString(2)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
@@ -2478,6 +2769,7 @@ class MainActivity : Activity() {
             val keys = p.keys()
             while (keys.hasNext()) {
                 val k = keys.next(); val o = p.getJSONObject(k)
+                if (k.startsWith("proxy_")) continue
                 when (o.optString("t")) {
                     "Boolean" -> editor.putBoolean(k, o.optString("v").toBoolean())
                     "Integer" -> editor.putInt(k, o.optString("v").toIntOrNull() ?: 0)
@@ -2494,11 +2786,11 @@ class MainActivity : Activity() {
 
     private fun showAbout() {
         val (shell, body) = panelShell("About") { showSettings() }
-        body.addView(panelTitle("MoraNora v0.1.0-mora.6"))
+        body.addView(panelTitle("MoraNora v0.1.0-mora.7"))
         body.addView(panelDesc(
             "SNS browser AMOLED hitam-putih, Rust core + WebView.\n" +
             "Clone fitur Nora (nonbili/Nora v0.9.10, AGPL-3.0), kode ditulis ulang.\n" +
-            "Extension AdBlock EasyList + Privacy EasyPrivacy.\n" +
+            "Extension AdBlock + Privacy + Proxy gratis browser-only.\n" +
             "Profil aktif: " + prefStr("active_profile", "Utama") +
             " • Diblokir sesi ini: " + blockedCount
         ))
@@ -2514,6 +2806,7 @@ class MainActivity : Activity() {
     private fun showChangelog() {
         val (shell, body) = panelShell("Changelog") { showSettings() }
         body.addView(panelDesc(
+            "mora.7 — Proxy Extension bawaan: cari + tes proxy HTTP gratis elite/SSL, fallback 3 server, proxy manual HTTP/SOCKS5, browser-only tanpa izin VPN. Proxy publik tidak dipercaya untuk login.\n\n" +
             "mora.6 — Mode 120 Hz (refresh rate tertinggi) + frame meter fps/p50, VPN WireGuard built-in (import config .conf/paste, connect/disconnect, status), scroll WebView tanpa overscroll/scrollbar. Server VPN tidak dibundel: pakai config provider/server sendiri.\n\n" +
             "mora.5 — Kompatibilitas website seluas mungkin: popup OAuth, upload file, " +
             "fullscreen video, kamera/mikrofon/lokasi, dialog JS, skema aplikasi lain, " +
